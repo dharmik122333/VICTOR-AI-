@@ -1,0 +1,407 @@
+//! Pure OS-neutral state, 0.5 s confirm-pill grace timer, settings/config
+//! persistence, history store, and `SessionUi` bridge for the Windows GUI.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use freefall_client_core::backend::SessionUi;
+use freefall_client_core::protocol::{
+    ConfirmReply, ConfirmRequest, ErrorEvent, LabelUpdated, LiveActivity, LiveState, LiveTranscript, Mode, SafetyEvent,
+    SessionCreated, TaskUpdated,
+};
+use serde::{Deserialize, Serialize};
+
+pub const CONFIRM_GRACE_SECS: f64 = 0.5;
+pub const MAX_HISTORY: usize = 200;
+
+#[derive(Debug, Clone)]
+pub struct ConfirmPrompt {
+    pub confirm_id: String,
+    pub summary: String,
+    pub countdown_s: f64,
+    pub shown_at: Instant,
+}
+
+impl ConfirmPrompt {
+    pub fn from_request(req: &ConfirmRequest) -> Self {
+        Self {
+            confirm_id: req.confirm_id.clone(),
+            summary: req.summary.clone(),
+            countdown_s: req.countdown_s.max(1.0),
+            shown_at: Instant::now(),
+        }
+    }
+
+    pub fn elapsed_s(&self) -> f64 {
+        self.shown_at.elapsed().as_secs_f64()
+    }
+
+    pub fn remaining_s(&self) -> f64 {
+        (self.countdown_s - self.elapsed_s()).max(0.0)
+    }
+
+    pub fn expired(&self) -> bool {
+        self.elapsed_s() >= self.countdown_s
+    }
+
+    /// 0.5 s anti-accidental-click grace window (matching macOS `ConfirmPillTests`).
+    pub fn can_approve(&self) -> bool {
+        self.shown_at.elapsed() >= Duration::from_secs_f64(CONFIRM_GRACE_SECS)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuiSettings {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub private_app: Option<String>,
+    #[serde(default)]
+    pub drive_consent: bool,
+    #[serde(default = "default_true")]
+    pub drawings_visible: bool,
+    #[serde(default = "default_true")]
+    pub speak_live: bool,
+    #[serde(default = "default_true")]
+    pub confirmations: bool,
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default = "default_decider")]
+    pub decider: String,
+    #[serde(default = "default_stt")]
+    pub stt: String,
+    #[serde(default)]
+    pub onboarded: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_provider() -> String {
+    "openai:gpt-6-luna".into()
+}
+fn default_decider() -> String {
+    "local".into()
+}
+fn default_stt() -> String {
+    "whisper".into()
+}
+
+impl Default for GuiSettings {
+    fn default() -> Self {
+        Self {
+            mode: "dry-run".into(),
+            private_app: None,
+            drive_consent: false,
+            drawings_visible: true,
+            speak_live: true,
+            confirmations: true,
+            provider: default_provider(),
+            decider: default_decider(),
+            stt: default_stt(),
+            onboarded: false,
+        }
+    }
+}
+
+impl GuiSettings {
+    pub fn parsed_mode(&self) -> Mode {
+        Mode::parse(&self.mode).unwrap_or(Mode::DryRun)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryItem {
+    pub timestamp: String,
+    pub request: String,
+    pub mode: String,
+    pub target: Option<String>,
+    pub status: String,
+    pub reply: String,
+}
+
+pub fn home_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("USERPROFILE")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Ok(p) = std::env::var("HOME")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    PathBuf::from(".")
+}
+
+pub fn gui_settings_path(home: &Path) -> PathBuf {
+    home.join(".freefall").join("windows-gui.json")
+}
+
+pub fn gui_history_path(home: &Path) -> PathBuf {
+    home.join(".freefall").join("windows-history.json")
+}
+
+pub fn brain_config_path(home: &Path) -> PathBuf {
+    home.join(".config").join("freefall").join("config.toml")
+}
+
+pub fn load_settings_from(path: &Path) -> GuiSettings {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return GuiSettings::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_settings_to(path: &Path, settings: &GuiSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create settings dir: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| format!("write settings: {e}"))
+}
+
+/// Sync selected provider/decider/stt cleanly to `~/.config/freefall/config.toml`
+/// without overwriting unrelated keys a user edited by hand.
+pub fn write_brain_toml_fields(path: &Path, settings: &GuiSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+    }
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut kept: Vec<String> = existing
+        .lines()
+        .filter(|ln| {
+            let t = ln.trim_start();
+            !(t.starts_with("provider =")
+                || t.starts_with("decider =")
+                || t.starts_with("stt =")
+                || t.starts_with("drive_allowed =")
+                || t.starts_with("confirmations ="))
+        })
+        .map(String::from)
+        .collect();
+    let esc = |s: &str| serde_json::to_string(s.trim()).unwrap_or_else(|_| "\"\"".into());
+    if !settings.provider.trim().is_empty() {
+        kept.push(format!("provider = {}", esc(&settings.provider)));
+    }
+    if !settings.decider.trim().is_empty() {
+        kept.push(format!("decider = {}", esc(&settings.decider)));
+    }
+    if !settings.stt.trim().is_empty() {
+        kept.push(format!("stt = {}", esc(&settings.stt)));
+    }
+    kept.push(format!("drive_allowed = {}", settings.drive_consent));
+    kept.push(format!("confirmations = {}", settings.confirmations));
+    let out = kept.join("\n") + "\n";
+    fs::write(path, out).map_err(|e| format!("write config.toml: {e}"))
+}
+
+pub fn load_history_from(path: &Path) -> Vec<HistoryItem> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn append_history_to(path: &Path, item: HistoryItem) -> Result<Vec<HistoryItem>, String> {
+    let mut items = load_history_from(path);
+    items.insert(0, item);
+    if items.len() > MAX_HISTORY {
+        items.truncate(MAX_HISTORY);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create history dir: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| format!("write history: {e}"))?;
+    Ok(items)
+}
+
+#[derive(Debug, Clone)]
+pub enum GuiCommand {
+    Submit {
+        text: String,
+        mode: Mode,
+        private_app: Option<String>,
+    },
+    SetMic(bool),
+    ToggleLive {
+        on: bool,
+        provider: Option<String>,
+        speak: bool,
+    },
+    ClearDrawings,
+    SetDrawPaused(bool),
+    SetDrawVisible(bool),
+    SetSpeakLive(bool),
+    ConfigureSession {
+        mode: Mode,
+        private_app: Option<String>,
+        drive_consent: bool,
+        drawings_visible: bool,
+        speak_live: bool,
+    },
+    StopAll,
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+pub enum GuiEvent {
+    SessionCreated(SessionCreated),
+    Label(LabelUpdated),
+    Say(String),
+    Error(ErrorEvent),
+    Task(TaskUpdated),
+    Safety(SafetyEvent),
+    Confirm(ConfirmPrompt),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
+    FrameHold(bool),
+    Status(String),
+}
+
+pub struct GuiSessionBridge {
+    events_tx: Sender<GuiEvent>,
+    confirm_replies: Arc<Mutex<VecDeque<ConfirmReply>>>,
+    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl GuiSessionBridge {
+    pub fn new(
+        events_tx: Sender<GuiEvent>,
+        confirm_replies: Arc<Mutex<VecDeque<ConfirmReply>>>,
+        notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self {
+            events_tx,
+            confirm_replies,
+            notify,
+        }
+    }
+
+    fn emit(&self, ev: GuiEvent) {
+        let _ = self.events_tx.send(ev);
+        if let Some(n) = &self.notify {
+            n();
+        }
+    }
+}
+
+impl SessionUi for GuiSessionBridge {
+    fn confirm_request(&mut self, req: &ConfirmRequest) {
+        self.emit(GuiEvent::Confirm(ConfirmPrompt::from_request(req)));
+    }
+
+    fn poll_confirm_reply(&mut self) -> Option<ConfirmReply> {
+        self.confirm_replies
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+    }
+
+    fn on_label(&mut self, label: &LabelUpdated) {
+        self.emit(GuiEvent::Label(label.clone()));
+    }
+
+    fn on_say(&mut self, text: &str) {
+        self.emit(GuiEvent::Say(text.to_string()));
+    }
+
+    fn on_error(&mut self, err: &ErrorEvent) {
+        self.emit(GuiEvent::Error(err.clone()));
+    }
+
+    fn on_task(&mut self, task: &TaskUpdated) {
+        self.emit(GuiEvent::Task(task.clone()));
+    }
+
+    fn on_safety(&mut self, ev: &SafetyEvent) {
+        self.emit(GuiEvent::Safety(ev.clone()));
+    }
+
+    fn on_live_state(&mut self, state: &LiveState) {
+        self.emit(GuiEvent::LiveState(state.clone()));
+    }
+
+    fn on_live_transcript(&mut self, tr: &LiveTranscript) {
+        self.emit(GuiEvent::LiveTranscript(tr.clone()));
+    }
+
+    fn on_live_activity(&mut self, act: &LiveActivity) {
+        self.emit(GuiEvent::LiveActivity(act.clone()));
+    }
+
+    fn on_frame_hold(&mut self, held: bool) {
+        self.emit(GuiEvent::FrameHold(held));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_prompt_blocks_approval_during_initial_grace_period() {
+        let prompt = ConfirmPrompt {
+            confirm_id: "c1".into(),
+            summary: "click Send".into(),
+            countdown_s: 10.0,
+            shown_at: Instant::now(),
+        };
+        assert!(!prompt.can_approve());
+        let older = ConfirmPrompt {
+            shown_at: Instant::now() - Duration::from_millis(600),
+            ..prompt
+        };
+        assert!(older.can_approve());
+        assert!(!older.expired());
+    }
+
+    #[test]
+    fn settings_and_history_roundtrip_and_preserve_other_toml_lines() {
+        let tmp = std::env::temp_dir().join(format!("freefall-gui-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let spath = tmp.join("gui.json");
+        let s = GuiSettings {
+            mode: "guide".into(),
+            private_app: Some("notepad".into()),
+            onboarded: true,
+            ..Default::default()
+        };
+        save_settings_to(&spath, &s).unwrap();
+        assert_eq!(load_settings_from(&spath), s);
+
+        let toml = tmp.join("config.toml");
+        fs::write(&toml, "max_turns = 18\nprovider = \"old\"\n").unwrap();
+        write_brain_toml_fields(&toml, &s).unwrap();
+        let updated = fs::read_to_string(&toml).unwrap();
+        assert!(updated.contains("max_turns = 18"));
+        assert!(updated.contains("provider = \"openai:gpt-6-luna\""));
+        assert!(updated.contains("drive_allowed = false"));
+        assert!(updated.contains("confirmations = true"));
+        assert!(!updated.contains("\"old\""));
+
+        let hpath = tmp.join("history.json");
+        let list = append_history_to(
+            &hpath,
+            HistoryItem {
+                timestamp: "12:00:00".into(),
+                request: "open notepad".into(),
+                mode: "dry-run".into(),
+                target: None,
+                status: "done".into(),
+                reply: "ok".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(list.len(), 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

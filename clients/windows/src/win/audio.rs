@@ -1,0 +1,352 @@
+//! Windows WASAPI shared-mode microphone capture (`audio_in` @ 24 kHz mono
+//! PCM16) and speaker playback (`voice_out`).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use freefall_client_core::backend::Audio;
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
+    eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
+use windows::core::GUID;
+
+use crate::audio::{CHUNK_BYTES, MicResampler, PlaybackBuffer, SampleFormat};
+
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
+unsafe fn detect_format(pwfx: *const WAVEFORMATEX) -> Result<(SampleFormat, u32, u16), String> {
+    unsafe {
+        let fmt = &*pwfx;
+        let sample_rate = fmt.nSamplesPerSec;
+        let channels = fmt.nChannels;
+        let bits = fmt.wBitsPerSample;
+        let sf = match fmt.wFormatTag as u32 {
+            WAVE_FORMAT_PCM if bits == 16 => SampleFormat::I16,
+            tag if tag == WAVE_FORMAT_IEEE_FLOAT_TAG as u32 && bits == 32 => SampleFormat::F32,
+            tag if tag == WAVE_FORMAT_EXTENSIBLE_TAG as u32 => {
+                let ext = &*(pwfx as *const WAVEFORMATEXTENSIBLE);
+                let sub = ext.SubFormat;
+                if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+                    SampleFormat::F32
+                } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
+                    SampleFormat::I16
+                } else {
+                    return Err(format!("unsupported WASAPI extensible format: {bits} bits"));
+                }
+            }
+            other => return Err(format!("unsupported WASAPI format tag {other} ({bits} bits)")),
+        };
+        Ok((sf, sample_rate, channels))
+    }
+}
+
+pub struct WinAudio {
+    mic_running: Arc<AtomicBool>,
+    mic_level_bits: Arc<AtomicU32>,
+    mic_resampler: Arc<Mutex<MicResampler>>,
+    mic_error: Arc<Mutex<Option<String>>>,
+    mic_thread: Option<JoinHandle<()>>,
+    render_running: Arc<AtomicBool>,
+    playback: Arc<Mutex<PlaybackBuffer>>,
+    render_thread: Option<JoinHandle<()>>,
+}
+
+impl Default for WinAudio {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WinAudio {
+    pub fn new() -> Self {
+        Self {
+            mic_running: Arc::new(AtomicBool::new(false)),
+            mic_level_bits: Arc::new(AtomicU32::new(0)),
+            mic_resampler: Arc::new(Mutex::new(MicResampler::new(48_000, 1))),
+            mic_error: Arc::new(Mutex::new(None)),
+            mic_thread: None,
+            render_running: Arc::new(AtomicBool::new(false)),
+            playback: Arc::new(Mutex::new(PlaybackBuffer::default())),
+            render_thread: None,
+        }
+    }
+
+    fn ensure_render_started(&mut self) {
+        if self.render_thread.is_some() {
+            return;
+        }
+        self.render_running.store(true, Ordering::SeqCst);
+        let running = Arc::clone(&self.render_running);
+        let playback = Arc::clone(&self.playback);
+        if let Ok(h) = thread::Builder::new()
+            .name("freefall-wasapi-out".into())
+            .spawn(move || run_render_thread(running, playback))
+        {
+            self.render_thread = Some(h);
+        }
+    }
+}
+
+impl Audio for WinAudio {
+    fn start_mic(&mut self) -> Result<(), String> {
+        if self.mic_thread.is_some() {
+            return Ok(());
+        }
+        if let Ok(mut err) = self.mic_error.lock() {
+            *err = None;
+        }
+        self.mic_running.store(true, Ordering::SeqCst);
+        let running = Arc::clone(&self.mic_running);
+        let level_bits = Arc::clone(&self.mic_level_bits);
+        let resampler = Arc::clone(&self.mic_resampler);
+        let mic_error = Arc::clone(&self.mic_error);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let handle = thread::Builder::new()
+            .name("freefall-wasapi-in".into())
+            .spawn(move || run_capture_thread(running, level_bits, resampler, mic_error, tx))
+            .map_err(|e| format!("wasapi mic thread: {e}"))?;
+
+        match rx.recv() {
+            Ok(Ok(())) => {
+                self.mic_thread = Some(handle);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err("wasapi mic thread failed before initialization".into())
+            }
+        }
+    }
+
+    fn stop_mic(&mut self) {
+        self.mic_running.store(false, Ordering::SeqCst);
+        if let Some(h) = self.mic_thread.take() {
+            let _ = h.join();
+        }
+        if let Ok(mut r) = self.mic_resampler.lock() {
+            r.flush();
+        }
+        self.mic_level_bits.store(0, Ordering::Relaxed);
+    }
+
+    fn drain_mic_pcm(&mut self) -> Vec<Vec<u8>> {
+        self.mic_resampler
+            .lock()
+            .map(|mut r| r.drain())
+            .unwrap_or_default()
+    }
+
+    fn mic_level(&self) -> f32 {
+        f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed))
+    }
+
+    fn play_voice(&mut self, pcm24k: &[u8]) {
+        self.ensure_render_started();
+        if let Ok(mut pb) = self.playback.lock() {
+            pb.push_pcm24k_le(pcm24k);
+        }
+    }
+
+    fn flush_voice(&mut self) {
+        if let Ok(mut pb) = self.playback.lock() {
+            pb.flush();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_mic();
+        self.flush_voice();
+    }
+}
+
+impl Drop for WinAudio {
+    fn drop(&mut self) {
+        self.stop_mic();
+        self.render_running.store(false, Ordering::SeqCst);
+        if let Some(h) = self.render_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_capture_thread(
+    running: Arc<AtomicBool>,
+    level_bits: Arc<AtomicU32>,
+    resampler: Arc<Mutex<MicResampler>>,
+    err_slot: Arc<Mutex<Option<String>>>,
+    ready: std::sync::mpsc::SyncSender<Result<(), String>>,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let init = (|| -> Result<(IAudioClient, IAudioCaptureClient, SampleFormat, u32, u16), String> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("MMDevEnum: {e}"))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eCapture, eConsole)
+                .map_err(|e| format!("no default microphone: {e}"))?;
+            let client: IAudioClient = device
+                .Activate(CLSCTX_INPROC_SERVER, None)
+                .map_err(|e| format!("AudioClient activate: {e}"))?;
+            let pwfx = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
+            let fmt_res = detect_format(pwfx);
+            let duration_100ns = 1_000_000i64; // 100 ms buffer
+            let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, duration_100ns, 0, pwfx, None);
+            CoTaskMemFree(Some(pwfx as *const _));
+            init_res.map_err(|e| format!("AudioClient::Initialize: {e}"))?;
+            let (sf, rate, ch) = fmt_res?;
+            let cap: IAudioCaptureClient = client
+                .GetService()
+                .map_err(|e| format!("IAudioCaptureClient: {e}"))?;
+            client.Start().map_err(|e| format!("AudioClient::Start: {e}"))?;
+            Ok((client, cap, sf, rate, ch))
+        })();
+
+        let (client, cap, sf, _rate, ch) = match init {
+            Ok((client, cap, sf, rate, ch)) => {
+                if let Ok(mut r) = resampler.lock() {
+                    *r = MicResampler::new(rate, ch);
+                }
+                let _ = ready.send(Ok(()));
+                (client, cap, sf, rate, ch)
+            }
+            Err(e) => {
+                if let Ok(mut slot) = err_slot.lock() {
+                    *slot = Some(e.clone());
+                }
+                let _ = ready.send(Err(e));
+                return;
+            }
+        };
+
+        while running.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+            loop {
+                let Ok(pkt_frames) = cap.GetNextPacketSize() else {
+                    break;
+                };
+                if pkt_frames == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut frames_avail = 0u32;
+                let mut flags = 0u32;
+                if cap
+                    .GetBuffer(&mut data_ptr, &mut frames_avail, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+                let n = frames_avail as usize;
+                let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+                if let Ok(mut r) = resampler.lock() {
+                    if silent {
+                        let zeros = vec![0.0f32; n * ch as usize];
+                        r.push_f32(&zeros);
+                    } else {
+                        match sf {
+                            SampleFormat::F32 => {
+                                let slice = std::slice::from_raw_parts(data_ptr as *const f32, n * ch as usize);
+                                r.push_f32(slice);
+                            }
+                            SampleFormat::I16 => {
+                                let slice = std::slice::from_raw_parts(data_ptr as *const i16, n * ch as usize);
+                                r.push_i16(slice);
+                            }
+                        }
+                    }
+                    // Guard against unbounded queue if session stops polling.
+                    while r.chunks.len() > 250 {
+                        r.chunks.pop_front();
+                    }
+                    level_bits.store(r.level().to_bits(), Ordering::Relaxed);
+                }
+                let _ = cap.ReleaseBuffer(frames_avail);
+            }
+        }
+        let _ = client.Stop();
+        let _ = CHUNK_BYTES;
+    }
+}
+
+fn run_render_thread(running: Arc<AtomicBool>, playback: Arc<Mutex<PlaybackBuffer>>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let init = (|| -> Result<(IAudioClient, IAudioRenderClient, u32, SampleFormat, u32, u16), String> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("MMDevEnum: {e}"))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("no speaker endpoint: {e}"))?;
+            let client: IAudioClient = device
+                .Activate(CLSCTX_INPROC_SERVER, None)
+                .map_err(|e| format!("Render AudioClient: {e}"))?;
+            let pwfx = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
+            let fmt_res = detect_format(pwfx);
+            let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, pwfx, None);
+            CoTaskMemFree(Some(pwfx as *const _));
+            init_res.map_err(|e| format!("Render Initialize: {e}"))?;
+            let (sf, rate, ch) = fmt_res?;
+            let buf_frames = client.GetBufferSize().map_err(|e| format!("GetBufferSize: {e}"))?;
+            let render: IAudioRenderClient = client
+                .GetService()
+                .map_err(|e| format!("IAudioRenderClient: {e}"))?;
+            client.Start().map_err(|e| format!("Render Start: {e}"))?;
+            Ok((client, render, buf_frames, sf, rate, ch))
+        })();
+
+        let Ok((client, render, buf_frames, sf, rate, ch)) = init else {
+            return;
+        };
+
+        while running.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+            let Ok(pad) = client.GetCurrentPadding() else {
+                break;
+            };
+            let free = buf_frames.saturating_sub(pad);
+            if free == 0 {
+                continue;
+            }
+            let Ok(data_ptr) = render.GetBuffer(free) else {
+                break;
+            };
+            let total_samples = free as usize * ch as usize;
+            let played = if let Ok(mut pb) = playback.lock() {
+                match sf {
+                    SampleFormat::F32 => {
+                        let slice = std::slice::from_raw_parts_mut(data_ptr as *mut f32, total_samples);
+                        pb.fill_render_f32(slice, rate, ch)
+                    }
+                    SampleFormat::I16 => {
+                        let slice = std::slice::from_raw_parts_mut(data_ptr as *mut i16, total_samples);
+                        pb.fill_render_i16(slice, rate, ch)
+                    }
+                }
+            } else {
+                0
+            };
+            let flags = if played == 0 {
+                AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+            } else {
+                0
+            };
+            let _ = render.ReleaseBuffer(free, flags);
+        }
+        let _ = client.Stop();
+    }
+}
