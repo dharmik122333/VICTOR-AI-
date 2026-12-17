@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from .. import winacl
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -30,7 +31,7 @@ from .session import Session
 def socket_path(port):
     directory = Path.home() / ".freefall"
     if sys.platform == "win32":
-        directory.mkdir(parents=True, exist_ok=True)
+        winacl.ensure_private_dir(directory)
         return directory / f"control-{port}.json"
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.stat()
@@ -252,6 +253,7 @@ async def _start_windows_control(hub, path):
         tmp = Path(name)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"port": server.sockets[0].getsockname()[1], "token": token}))
+        winacl.restrict_owner_only(tmp, is_dir=False)
         os.replace(tmp, path)
     except BaseException:
         if tmp is not None:

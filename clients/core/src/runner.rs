@@ -202,8 +202,21 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_setup(client_name, a, backends, hooks, output, |_| {})
+}
+
+/// [`run_with_output`] with a caller setup hook applied to the [`Client`]
+/// right before `session.create` (for platform overlay, audio, or UI).
+pub fn run_with_setup(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
+    setup: impl FnOnce(&mut Client<WsTransport>),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
@@ -236,6 +249,7 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    setup(&mut c);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {

@@ -11,14 +11,15 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{Audio, AxAction, Backends, OpenLauncher, Overlay, SessionUi};
+use crate::draw::{self, DrawCmd};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -32,10 +33,16 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
-    /// The token the launcher started the brain with. Set: `start` sends
-    /// the owner proof and fails unless the brain proves the same token, so
-    /// nothing is captured for a program that only holds the port.
+    /// Stored `owner_token`.
     pub owner_token: Option<String>,
+    /// Interactive confirmations allowed by the desktop GUI.
+    pub confirmations: Option<bool>,
+    /// Allow model to see drawings in full-screen capture (`draw.visible`).
+    pub drawings_visible: bool,
+    /// Enable `live` capability in `session.create`.
+    pub live_capable: bool,
+    /// Enable `voice.out` playback capability in `session.create`.
+    pub speak_live: bool,
 }
 
 impl ClientConfig {
@@ -48,6 +55,10 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            confirmations: None,
+            drawings_visible: false,
+            live_capable: false,
+            speak_live: false,
         }
     }
 }
@@ -151,6 +162,14 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    overlay: Option<Box<dyn Overlay>>,
+    audio: Option<Box<dyn Audio>>,
+    ui: Option<Box<dyn SessionUi>>,
+    launcher: Option<Box<dyn OpenLauncher>>,
+    audio_seq: u32,
+    mic_active: bool,
+    live_on: bool,
+    confirm_pending: Option<String>,
 }
 
 impl<T: Transport> Client<T> {
@@ -180,7 +199,51 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            overlay: None,
+            audio: None,
+            ui: None,
+            launcher: None,
+            audio_seq: 0,
+            mic_active: false,
+            live_on: false,
+            confirm_pending: None,
         }
+    }
+
+    pub fn set_overlay(&mut self, overlay: Box<dyn Overlay>) {
+        self.overlay = Some(overlay);
+    }
+
+    pub fn set_audio(&mut self, audio: Box<dyn Audio>) {
+        self.audio = Some(audio);
+    }
+
+    pub fn set_ui(&mut self, ui: Box<dyn SessionUi>) {
+        self.ui = Some(ui);
+    }
+
+    pub fn set_launcher(&mut self, launcher: Box<dyn OpenLauncher>) {
+        self.launcher = Some(launcher);
+    }
+
+    pub fn overlay_mut(&mut self) -> Option<&mut (dyn Overlay + 'static)> {
+        self.overlay.as_deref_mut()
+    }
+
+    pub fn audio_mut(&mut self) -> Option<&mut (dyn Audio + 'static)> {
+        self.audio.as_deref_mut()
+    }
+
+    pub fn ui_mut(&mut self) -> Option<&mut (dyn SessionUi + 'static)> {
+        self.ui.as_deref_mut()
+    }
+
+    pub fn live_on(&self) -> bool {
+        self.live_on
+    }
+
+    pub fn mic_active(&self) -> bool {
+        self.mic_active
     }
 
     pub fn now(&self) -> f64 {
@@ -215,6 +278,18 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.overlay.is_some() {
+            capabilities.push(CAPABILITY_DRAW.to_string());
+            if self.cfg.drawings_visible && target_app.is_none() {
+                capabilities.push(CAPABILITY_DRAW_VISIBLE.to_string());
+            }
+        }
+        if self.cfg.live_capable && self.audio.is_some() {
+            capabilities.push(CAPABILITY_LIVE.to_string());
+        }
+        if self.cfg.speak_live && self.audio.is_some() {
+            capabilities.push(CAPABILITY_VOICE_OUT.to_string());
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -236,6 +311,8 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            capture: None,
+            confirmations: self.cfg.confirmations,
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -287,6 +364,89 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    pub fn send_spoken_text(&mut self, text: &str) -> Result<(), String> {
+        self.send(
+            ev::INPUT_TEXT_APPEND,
+            &InputTextAppend {
+                text: text.to_string(),
+                replay: None,
+                routine_only: None,
+                spoken: Some(true),
+            },
+        )
+    }
+
+    pub fn start_live(&mut self, provider: Option<String>, speak: Option<bool>) -> Result<(), String> {
+        if let Some(a) = &mut self.audio {
+            a.start_mic()?;
+            self.mic_active = true;
+        }
+        self.send(ev::LIVE_START, &LiveStart { provider, speak })
+    }
+
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.mic_active = false;
+        self.live_on = false;
+        if let Some(a) = &mut self.audio {
+            a.stop();
+        }
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    pub fn set_mic_active(&mut self, active: bool) -> Result<(), String> {
+        if active {
+            if let Some(a) = &mut self.audio {
+                a.start_mic()?;
+            }
+            self.mic_active = true;
+            Ok(())
+        } else {
+            self.mic_active = false;
+            if let Some(a) = &mut self.audio {
+                a.stop_mic();
+            }
+            self.drain_mic_and_send()?;
+            self.send(ev::INPUT_AUDIO_END, &json!({}))
+        }
+    }
+
+    pub fn drain_mic_and_send(&mut self) -> Result<(), String> {
+        let chunks = match &mut self.audio {
+            Some(a) => a.drain_mic_pcm(),
+            None => return Ok(()),
+        };
+        for pcm in chunks {
+            self.audio_seq = self.audio_seq.wrapping_add(1);
+            self.t
+                .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, &pcm))?;
+        }
+        Ok(())
+    }
+
+    pub fn send_draw_event(&mut self, ev_data: &DrawEvent) -> Result<(), String> {
+        self.send(ev::DRAW_EVENT, ev_data)
+    }
+
+    pub fn tick_sidecars(&mut self) -> Result<(), String> {
+        if let Some(reply) = self.ui.as_mut().and_then(|u| u.poll_confirm_reply())
+            && self.confirm_pending.as_deref() == Some(reply.confirm_id.as_str())
+        {
+            self.confirm_pending = None;
+            self.send(ev::CONFIRM_REPLY, &reply)?;
+        }
+        let draw_events = match &mut self.overlay {
+            Some(o) => o.tick(),
+            None => Vec::new(),
+        };
+        for d_ev in draw_events {
+            self.send(ev::DRAW_EVENT, &d_ev)?;
+        }
+        if self.mic_active {
+            self.drain_mic_and_send()?;
+        }
+        Ok(())
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -393,18 +553,57 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.tick_sidecars()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if !self.stopped
+                    && self.cfg.speak_live
+                    && let Ok((MediaKind::VoiceOut, _ts, _seq, payload)) = media::decode(&bytes)
+                    && let Some(audio) = &mut self.audio
+                {
+                    audio.play_voice(payload);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
         self.handle(&event)?;
         Ok(Some(event))
+    }
+
+    /// Drain the next message (waiting up to `first_wait`) plus any already-queued
+    /// non-blocking messages (`VoiceOut` audio chunks or back-to-back commands).
+    pub fn pump_drain(&mut self, first_wait: Duration) -> Result<(), String> {
+        self.tick_sidecars()?;
+        let left = |t: Instant| t.saturating_duration_since(Instant::now());
+        let mut timeout = self.wake.map_or(first_wait, |t| first_wait.min(left(t)));
+        for _ in 0..64 {
+            match self.t.recv(timeout)? {
+                None => break,
+                Some(Incoming::Binary(bytes)) => {
+                    if !self.stopped
+                        && self.cfg.speak_live
+                        && let Ok((MediaKind::VoiceOut, _ts, _seq, payload)) = media::decode(&bytes)
+                        && let Some(audio) = &mut self.audio
+                    {
+                        audio.play_voice(payload);
+                    }
+                }
+                Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
+                Some(Incoming::Text(t)) => {
+                    let event = BrainEvent::parse(&t)?;
+                    self.handle(&event)?;
+                }
+            }
+            timeout = Duration::ZERO;
+        }
+        self.run_queue()
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -419,23 +618,76 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                if let Some(ui) = &mut self.ui {
+                    ui.on_label(l);
+                }
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                if let Some(ui) = &mut self.ui {
+                    ui.on_say(&s.text);
+                }
+            }
+            BrainEvent::Error(e) => {
+                self.log.push(format!("brain error {}: {}", e.code, e.message));
+                if let Some(ui) = &mut self.ui {
+                    ui.on_error(e);
+                }
+            }
+            BrainEvent::SafetyStarted(ev) | BrainEvent::SafetyFinished(ev) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.on_safety(ev);
+                }
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                if !self.stopped
+                    && let Some(ui) = &mut self.ui
+                {
+                    self.confirm_pending = Some(r.confirm_id.clone());
+                    ui.confirm_request(r);
+                } else {
+                    let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                    self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                    self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: r.confirm_id.clone(),
+                            approved,
+                        },
+                    )?;
+                }
+            }
+            BrainEvent::InkDraw(ink) => {
+                let mapping = self.frames.back().map(|(_, m)| *m);
+                if let Some(o) = &mut self.overlay {
+                    o.apply_ink(ink, mapping.as_ref());
+                }
+            }
+            BrainEvent::LiveState(st) => {
+                self.live_on = st.on;
+                if !st.on
+                    && let Some(a) = &mut self.audio
+                {
+                    self.mic_active = false;
+                    a.stop();
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.on_live_state(st);
+                }
+            }
+            BrainEvent::LiveTranscript(tr) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.on_live_transcript(tr);
+                }
+            }
+            BrainEvent::LiveActivity(act) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.on_live_activity(act);
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -460,7 +712,12 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.on_task(t);
+                }
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -523,6 +780,11 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        if self.overlay.is_some()
+            && let Some(cmd) = draw::parse_draw(&c.line).map_err(|e| format!("bad_command: {e}"))?
+        {
+            return self.run_draw(c, cmd);
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
@@ -629,10 +891,59 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
+    fn run_draw(&mut self, c: &WireCommand, cmd: DrawCmd) -> Result<Value, String> {
+        let display_bounds = self.b.capture.display_bounds(self.cfg.scope.display());
+        match cmd {
+            DrawCmd::Clear => {
+                if let Some(o) = &mut self.overlay {
+                    let _ = o.clear(false);
+                }
+                Ok(json!({ "via": "overlay" }))
+            }
+            DrawCmd::Draw(spec) => {
+                let mapping = c
+                    .frame_seq
+                    .or(c.seq)
+                    .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m))
+                    .or_else(|| self.frames.back().map(|(_, m)| *m));
+                let element_rect = if let Some(n) = spec.element {
+                    let r = c.element.as_ref().ok_or("bad_command: #N draw line without element ref")?;
+                    if r.n != n {
+                        return Err("bad_command: draw element id differs from table ref".into());
+                    }
+                    let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+                    let el = table.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
+                    let m = mapping.ok_or("no_frame_mapping")?;
+                    let sx = m.region[2] / (m.frame[0].max(1) as f64);
+                    let sy = m.region[3] / (m.frame[1].max(1) as f64);
+                    Some([
+                        m.region[0] + el.x as f64 * sx,
+                        m.region[1] + el.y as f64 * sy,
+                        el.w as f64 * sx,
+                        el.h as f64 * sy,
+                    ])
+                } else {
+                    None
+                };
+                let placement = draw::place(&spec, mapping.as_ref(), element_rect, display_bounds);
+                if let Some(o) = &mut self.overlay {
+                    o.apply(
+                        &spec,
+                        placement.as_ref(),
+                        element_rect,
+                        mapping.as_ref(),
+                        display_bounds,
+                    )?;
+                }
+                Ok(json!({ "via": "overlay" }))
+            }
+        }
+    }
+
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; Drive opens it
+    /// via the OS launcher when attached.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -641,6 +952,12 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive
+            && let Some(launcher) = &mut self.launcher
+        {
+            launcher.open_target(name)?;
+            return Ok(json!({ "via": "hid-events" }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
@@ -724,6 +1041,19 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        if matches!(e.kind, UserEventKind::KeyDown { escape: true })
+            && let Some(o) = &mut self.overlay
+            && let Some(ids) = o.clear(true)
+        {
+            self.send(
+                ev::DRAW_EVENT,
+                &DrawEvent {
+                    kind: DrawKind::Cleared,
+                    ids: (!ids.is_empty()).then_some(ids),
+                    by: Some(DrawBy::User),
+                },
+            )?;
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -732,6 +1062,15 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                self.confirm_pending = None;
+                self.mic_active = false;
+                if let Some(a) = &mut self.audio {
+                    a.stop();
+                }
+                if self.live_on {
+                    self.live_on = false;
+                    let _ = self.send(ev::LIVE_STOP, &json!({}));
+                }
                 NackScope::Escape
             }
         };

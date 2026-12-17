@@ -5,8 +5,10 @@ backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
+freefall-windows --gui           # tray app, CommandBox, ConfirmPill, Guide overlay, WASAPI Live
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
                  [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--live] [--hide-drawings] [--mute]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -56,6 +58,9 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
+| Guide overlay | Virtual-screen transparent layered window (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_NOACTIVATE`), Direct2D + DirectWrite rendering, `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` unless `draw.visible`), UIA password-field intersection block (`draw_secure_field`) | `overlay.rs`, `win/overlay.rs`, core `draw.rs` |
+| Audio & Live | WASAPI shared-mode mic capture & speaker render (`24 kHz` mono PCM16 LE 40 ms frames), Live mode & push-to-talk (`audio_in`, `voice_out`), `local-stt` supported via `pip install -e ".[local-stt]"` on Python 3.12–3.13 | `audio.rs`, `win/audio.rs` |
+| Desktop GUI (`--gui`) | `Shell_NotifyIconW` system tray, global hotkey `Ctrl+Shift+Space`, floating `CommandBox`, non-activating `ConfirmPill` (`0.5 s` anti-accidental-click grace), Setup/History window, `ShellExecuteW` app launcher | `gui.rs`, `win/gui.rs`, `win/launcher.rs` |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,

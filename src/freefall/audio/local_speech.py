@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.metadata
+import locale
 import os
 import shutil
 import sys
@@ -328,6 +329,13 @@ def language(supported: tuple[str, ...]) -> str:
 
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
+            pass
+    elif sys.platform == "win32":
+        try:
+            loc = locale.getlocale()[0]
+            if loc:
+                wanted.append(loc)
+        except (ValueError, OSError):
             pass
     wanted.append(os.environ.get("LANG", ""))
     for tag in wanted:

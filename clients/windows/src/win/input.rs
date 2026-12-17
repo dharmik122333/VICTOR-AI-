@@ -19,8 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    GA_ROOT, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -41,9 +42,18 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
 
-/// The window is the bound instance's (same pid, same start time).
+/// The window is the bound instance's (same pid, same start time), including a
+/// Store app frame (`ApplicationFrameHost`) or child WebView2 window whose
+/// top-level owner (`probe::owner_of(root).0`) is the bound app.
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
-    !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+    if h.0.is_null() || probe::start_time(target.pid) != Some(target.start_time) {
+        return false;
+    }
+    if probe::pid_of(h) == target.pid {
+        return true;
+    }
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    !root.0.is_null() && probe::owner_of(root).0 == target.pid
 }
 
 /// The target's control that takes keys: the thread's focus window; when
@@ -186,6 +196,30 @@ fn send(records: &[Record]) -> usize {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
+/// Drive SendInput sender that inserts a brief 15 ms settle pause between
+/// distinct mouse steps (`MOVE` -> `DOWN` -> `UP`), because WinUI 3 (WhatsApp)
+/// and WebView2/UWP apps (Instagram) often ignore 0 ms Move+Down+Up bursts.
+fn send_paced(records: &[Record]) -> usize {
+    if records.iter().filter(|r| matches!(r, Record::Mouse { .. })).count() <= 1 {
+        return send(records);
+    }
+    let mut accepted = 0usize;
+    let mut prev_mouse = false;
+    for rec in records {
+        let cur_mouse = matches!(rec, Record::Mouse { .. });
+        if prev_mouse && cur_mouse {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let n = send(std::slice::from_ref(rec));
+        accepted += n;
+        if n == 0 {
+            break;
+        }
+        prev_mouse = cur_mouse;
+    }
+    accepted
+}
+
 /// The virtual screen and the foreground thread's keyboard layout.
 fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
     // SAFETY: system metrics and the foreground thread's layout are plain reads.
@@ -262,7 +296,7 @@ impl WinInput {
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut send,
+            &mut send_paced,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));

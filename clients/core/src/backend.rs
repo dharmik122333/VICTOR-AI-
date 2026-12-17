@@ -1,9 +1,13 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
-use crate::plan::PlannedEvent;
+use crate::draw::{DrawPlacement, DrawSpec};
+use crate::plan::{Mapping, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{
+    AxElement, ConfirmReply, ConfirmRequest, DisplayInfo, DrawEvent, ErrorEvent, InkDraw, LabelUpdated, LiveActivity,
+    LiveState, LiveTranscript, Mode, SafetyEvent, TaskUpdated,
+};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -81,6 +85,69 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+}
+
+/// Optional on-screen drawing / Guide mode overlay (macOS, Windows).
+pub trait Overlay {
+    fn apply(
+        &mut self,
+        spec: &DrawSpec,
+        placement: Option<&DrawPlacement>,
+        element_rect: Option<[f64; 4]>,
+        mapping: Option<&Mapping>,
+        bounds: Option<[f64; 4]>,
+    ) -> Result<(), String>;
+    fn apply_ink(&mut self, _ink: &InkDraw, _mapping: Option<&Mapping>) {}
+    /// Clear drawings; return `Some(ids)` if at least one drawing was cleared.
+    fn clear(&mut self, by_user: bool) -> Option<Vec<String>>;
+    fn set_visible(&mut self, _visible: bool) {}
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn set_paused(&mut self, _paused: bool) {}
+    /// Poll user interaction / expiry and emit outbound `DrawEvent`s.
+    fn tick(&mut self) -> Vec<DrawEvent> {
+        Vec::new()
+    }
+}
+
+/// Optional microphone & voice playback backend (`live` / `voice.out`).
+pub trait Audio {
+    fn start_mic(&mut self) -> Result<(), String>;
+    fn stop_mic(&mut self);
+    /// Return queued 24 kHz mono PCM16 LE chunks (1920 bytes / 40 ms each).
+    fn drain_mic_pcm(&mut self) -> Vec<Vec<u8>>;
+    fn mic_level(&self) -> f32 {
+        0.0
+    }
+    fn play_voice(&mut self, _pcm24k: &[u8]) {}
+    fn flush_voice(&mut self) {}
+    fn stop(&mut self) {
+        self.stop_mic();
+        self.flush_voice();
+    }
+}
+
+/// Optional desktop UI bridge (ConfirmPill, status labels, transcripts).
+pub trait SessionUi {
+    fn confirm_request(&mut self, _req: &ConfirmRequest) {}
+    fn poll_confirm_reply(&mut self) -> Option<ConfirmReply> {
+        None
+    }
+    fn on_label(&mut self, _label: &LabelUpdated) {}
+    fn on_say(&mut self, _text: &str) {}
+    fn on_error(&mut self, _err: &ErrorEvent) {}
+    fn on_task(&mut self, _task: &TaskUpdated) {}
+    fn on_safety(&mut self, _ev: &SafetyEvent) {}
+    fn on_live_state(&mut self, _state: &LiveState) {}
+    fn on_live_transcript(&mut self, _tr: &LiveTranscript) {}
+    fn on_live_activity(&mut self, _act: &LiveActivity) {}
+    fn on_frame_hold(&mut self, _held: bool) {}
+}
+
+/// Optional OS launcher for `open "App or folder"` in Drive mode.
+pub trait OpenLauncher {
+    fn open_target(&mut self, target: &str) -> Result<(), String>;
 }
 
 /// Every OS seam a client needs, boxed so the session is OS-neutral.

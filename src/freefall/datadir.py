@@ -20,6 +20,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import winacl
 from .app_notes import FILE_NAME as NOTES_FILE
 
 TASKS_FILE = "tasks.sqlite"
@@ -70,7 +71,12 @@ def _privacy(folder: Path) -> tuple[str, str]:
     except OSError:
         return "missing", "not created yet"
     if sys.platform == "win32":
-        return "private", "your user profile's access rules apply"
+        owner_ok, others_read, others_write = winacl.check_private(folder)
+        if not owner_ok:
+            return "shared", "owned by another user"
+        if others_read or others_write:
+            return "shared", "ACLs allow other users access"
+        return "private", "owner-only ACL"
     if info.st_uid != os.getuid():
         return "shared", f"owned by user {info.st_uid}, not you"
     if info.st_mode & 0o077:

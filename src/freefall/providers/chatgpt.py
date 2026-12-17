@@ -40,13 +40,15 @@ import atexit
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
-from .. import __version__
+from .. import __version__, winacl
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
@@ -171,6 +173,21 @@ _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if sys.platform == "win32":
+        dirs = [
+            str(home / "AppData/Roaming/npm"),
+            str(home / "AppData/Local/Programs/codex"),
+            str(home / ".local/bin"),
+            str(home / ".bun/bin"),
+            str(home / ".volta/bin"),
+            str(home / ".cargo/bin"),
+        ]
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            npm_dir = str(Path(appdata) / "npm")
+            if npm_dir not in dirs:
+                dirs.insert(0, npm_dir)
+        return dirs
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -184,8 +201,20 @@ def _candidate_dirs(home: Path) -> list[str]:
     return dirs
 
 
+def _windows_system_path() -> list[str]:
+    root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+    return [os.path.join(root, "System32"), root]
+
+
+def _windows_pathext() -> tuple[str, ...]:
+    raw = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    return tuple(ext.lower() for ext in raw.split(";") if ext.startswith("."))
+
+
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
+    """Native file ownership & ACL checks must be available before trusting a CLI."""
+    if sys.platform == "win32" and winacl.is_available():
+        return None
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -195,9 +224,11 @@ def ownership_issue() -> str | None:
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root/admins or this user, not writable by untrusted users."""
     if ownership_issue():
         return False
+    if sys.platform == "win32":
+        return winacl.is_trusted_path(path)
     try:
         st = path.stat()
     except OSError:
@@ -218,7 +249,12 @@ def trusted_executable(path: str | Path) -> str | None:
         real = p.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if not real.is_file() or not os.access(real, os.X_OK):
+    if not real.is_file():
+        return None
+    if sys.platform == "win32":
+        if real.suffix.lower() not in _windows_pathext():
+            return None
+    elif not os.access(real, os.X_OK):
         return None
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
@@ -256,13 +292,15 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
+    names = ("codex.exe", "codex.cmd", "codex.bat", "codex.com") if sys.platform == "win32" else ("codex",)
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
+        for name in names:
+            found = trusted_executable(os.path.join(folder, name))
+            if found:
+                return found
     return None
 
 
@@ -288,6 +326,26 @@ _ENV_KEEP = {
     "no_proxy",
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "TEMP",
+    "TMP",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "SystemRoot",
+    "ComSpec",
+    "AppData",
+    "LocalAppData",
+    "ProgramFiles",
+    "CommonProgramFiles",
 }
 
 
@@ -297,11 +355,12 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    system_dirs = _windows_system_path() if sys.platform == "win32" else _SYSTEM_PATH
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
         *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
+        *system_dirs,
     ]
     path: list[str] = []
     for f in folders:
@@ -311,12 +370,18 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     return out
 
 
+def _exec_argv(argv: Sequence[str]) -> list[str]:
+    if sys.platform == "win32" and Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *argv]
+    return list(argv)
+
+
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
     """Run a Codex CLI command: trimmed environment, home folder as the working
     folder (no project config from wherever the brain was started)."""
     try:
         return subprocess.run(
-            argv,
+            _exec_argv(argv),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -466,7 +531,7 @@ _LIVE_PIDS: set[int] = set()
 def _kill_leftovers() -> None:
     for pid in list(_LIVE_PIDS):
         try:
-            os.kill(pid, 15)
+            os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
 
@@ -484,7 +549,7 @@ class ProcessTransport(Transport):
     async def start(self) -> None:
         try:
             self.proc = await asyncio.create_subprocess_exec(
-                *self.argv,
+                *_exec_argv(self.argv),
                 cwd=self.cwd,
                 env=self.env,
                 stdin=asyncio.subprocess.PIPE,
@@ -776,7 +841,11 @@ class ChatGPTProvider:
     async def _client(self) -> CodexClient:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
-            Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            wd = Path(self.workdir)
+            existed = wd.exists()
+            wd.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not existed:
+                winacl.restrict_owner_only(wd, is_dir=True)
         client = await shared_client(argv, self.workdir, self._factory)
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")

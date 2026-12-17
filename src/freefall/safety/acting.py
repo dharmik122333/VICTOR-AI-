@@ -84,8 +84,16 @@ def acting() -> Iterator[None]:
     holds it, LockUnavailable if the lock file cannot be opened."""
     path = lock_path()
     try:
+        parent_existed = path.parent.exists()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not parent_existed:
+            from .. import winacl
+
+            winacl.restrict_owner_only(path.parent, is_dir=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        from .. import winacl
+
+        winacl.restrict_owner_only(path, is_dir=False)
     except OSError as exc:
         raise LockUnavailable(exc) from None
     try:

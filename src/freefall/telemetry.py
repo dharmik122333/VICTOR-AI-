@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from . import winacl
 from .clock import SessionClock
 
 
@@ -30,10 +31,14 @@ class Telemetry:
             d = Path(runs_dir)
             # Typed text lands here: a new runs dir and every log are owner-only.
             # An existing dir keeps the mode its owner gave it.
+            existed = d.exists()
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not existed:
+                winacl.restrict_owner_only(d, is_dir=True)
             self.path = d / f"{self.session_id}.jsonl"
             fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
             self._fh = os.fdopen(fd, "a", encoding="utf-8")
+            winacl.restrict_owner_only(self.path, is_dir=False)
 
     def event(self, type_: str, **fields: Any) -> None:
         if not self._fh:

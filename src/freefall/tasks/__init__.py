@@ -51,7 +51,13 @@ class TaskStore:
         in_memory = str(path) == ":memory:"
         if not in_memory:
             # Private like the brain's control socket, which shares this folder.
-            Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            parent = Path(path).parent
+            existed = parent.exists()
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not existed:
+                from .. import winacl
+
+                winacl.restrict_owner_only(parent, is_dir=True)
         self.db = sqlite3.connect(str(path))
         self.db.executescript(SCHEMA)
         self.session = session
