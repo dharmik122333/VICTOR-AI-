@@ -237,6 +237,20 @@ cargo clippy --manifest-path .\clients\Cargo.toml --package freefall-protocol --
 
 ---
 
+## Windows Code Signing (Smart App Control Ready)
+
+Self-signed certificates do **not** satisfy Windows 11 Smart App Control. To ship CA-signed binaries that Windows trusts out of the box:
+
+- **Option 1 (Free for Open Source): [SignPath Foundation](https://signpath.io/)** — apply with this public MIT repo and connect it to [`.github/workflows/release-windows-signed.yml`](.github/workflows/release-windows-signed.yml).
+- **Option 2 (Paid): Microsoft Trusted Signing / OV / EV cert** — add `SIGN_PFX_BASE64` and `SIGN_PFX_PASSWORD` GitHub Actions secrets, or sign locally via:
+  ```powershell
+  .\scripts\sign-victor.ps1 -PfxPath C:\certs\victor.pfx -PfxPassword $env:PFX_PASS `
+    .\dist\Victor-AI-Windows-x64\Victor AI.exe .\dist\Victor-AI-Windows-x64\bin\freefall-windows.exe
+  ```
+- Tag any release (`git tag v0.3.1 && git push origin v0.3.1`) to build, sign (when configured), checksum, and publish `Victor-AI-Windows-x64.zip` automatically.
+
+---
+
 ## License & Shoutout
 
 - Built for Windows as **Victor AI** by **Dharmik** (`dharmik122333`).

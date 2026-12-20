@@ -1,0 +1,74 @@
+name: Release Windows (Signed-Ready)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-sign-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build portable Victor AI Windows x64 bundle
+        shell: pwsh
+        run: |
+          $py = (Get-Command python).Source
+          .\scripts\build-victor-dist.ps1 -HostPython $py -SkipMsi
+
+      - name: Sign Victor binaries (when PFX secrets are configured)
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGN_PFX_BASE64)) {
+            Write-Host "No SIGN_PFX_BASE64 secret configured — leaving artifact unsigned for SignPath or manual signing."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "victor-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          try {
+            .\scripts\sign-victor.ps1 -PfxPath $pfx -PfxPassword $env:SIGN_PFX_PASSWORD `
+              ".\dist\Victor-AI-Windows-x64\Victor AI.exe" `
+              ".\dist\Victor-AI-Windows-x64\bin\freefall-windows.exe"
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+          $zip = ".\dist\Victor-AI-Windows-x64.zip"
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+          Compress-Archive -Path ".\dist\Victor-AI-Windows-x64" -DestinationPath $zip -CompressionLevel Optimal
+
+      - name: Compute SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath ".\dist\Victor-AI-Windows-x64.zip").Hash
+          "$hash  Victor-AI-Windows-x64.zip" | Set-Content -Encoding ascii ".\dist\Victor-AI-Windows-x64.zip.sha256"
+          Write-Host "SHA256: $hash"
+
+      - name: Upload build artifact (for SignPath / inspection)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Victor-AI-Windows-x64
+          path: |
+            dist/Victor-AI-Windows-x64.zip
+            dist/Victor-AI-Windows-x64.zip.sha256
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Victor-AI-Windows-x64.zip
+            dist/Victor-AI-Windows-x64.zip.sha256
