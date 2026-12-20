@@ -18,19 +18,22 @@ use freefall_client_core::protocol::{ConfirmReply, Mode};
 use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject,
-    DRAW_TEXT_FORMAT, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    FrameRect, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_RETURN,
+    EnableWindow, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture,
+    SetCapture, UnregisterHotKey, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
@@ -39,16 +42,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
     CB_RESETCONTENT, CB_SETCURSEL, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetCursorPos,
-    GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDI_APPLICATION, IsDialogMessageW,
-    IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LoadIconW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    IDI_APPLICATION, IsDialogMessageW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
+    LB_SETCURSEL, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -71,6 +76,10 @@ const WM_APP_WORKER_EVENT: u32 = WM_APP + 11;
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const TRAY_UID: u32 = 1;
 const CONFIRM_TICK_TIMER: usize = 201;
+const ORB_PULSE_TIMER: usize = 202;
+const ORB_SIZE: i32 = 88;
+const LOGO_64_BGRA: &[u8] = include_bytes!("../../assets/victor_logo_64.bgra");
+const LOGO_16_BGRA: &[u8] = include_bytes!("../../assets/victor_logo_16.bgra");
 
 // Control IDs
 const IDC_PROMPT_EDIT: isize = 1001;
@@ -171,6 +180,12 @@ struct AppUiState {
     hwnd_cmd: HWND,
     hwnd_confirm: HWND,
     hwnd_settings: HWND,
+    hwnd_orb: HWND,
+
+    orb_phase: u32,
+    orb_user_speaking: bool,
+    orb_model_speaking: bool,
+    orb_drag: Option<(POINT, POINT)>,
 
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -209,10 +224,32 @@ impl AppUiState {
     fn restore_after_drive(&mut self) {
         if self.hid_for_drive {
             self.hid_for_drive = false;
-            unsafe {
-                let _ = ShowWindow(self.hwnd_cmd, SW_SHOWNA);
+            if !self.live_on {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd_cmd, SW_SHOWNA);
+                }
             }
         }
+    }
+
+    fn show_orb(&self) {
+        render_orb_layered(self);
+        unsafe {
+            let _ = ShowWindow(self.hwnd_orb, SW_SHOWNA);
+            if self.live_on || self.mic_holding {
+                let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 45, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER);
+            }
+        }
+    }
+
+    fn enter_live_orb(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd_cmd, SW_HIDE);
+            let _ = ShowWindow(self.hwnd_settings, SW_HIDE);
+        }
+        self.show_orb();
     }
 
     fn set_status_only(&self, status: &str) {
@@ -432,6 +469,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         register_class(w!("FreefallCmdBox"), Some(cmd_proc), hinst.into());
         register_class(w!("FreefallConfirmPill"), Some(confirm_proc), hinst.into());
         register_class(w!("FreefallSettingsWnd"), Some(settings_proc), hinst.into());
+        register_class(w!("FreefallLogoOrb"), Some(orb_proc), hinst.into());
 
         let hwnd_host = CreateWindowExW(
             Default::default(),
@@ -505,6 +543,22 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         apply_dark_chrome(hwnd_confirm);
         apply_dark_chrome(hwnd_settings);
 
+        let hwnd_orb = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("FreefallLogoOrb"),
+            w!("Victor Orb"),
+            WS_POPUP,
+            (sw - ORB_SIZE) / 2,
+            12,
+            ORB_SIZE,
+            ORB_SIZE,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .map_err(|e| format!("logo orb: {e}"))?;
+
         let font_ui = CreateFontW(
             -15,
             0,
@@ -572,6 +626,11 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             hwnd_cmd,
             hwnd_confirm,
             hwnd_settings,
+            hwnd_orb,
+            orb_phase: 0,
+            orb_user_speaking: false,
+            orb_model_speaking: false,
+            orb_drag: None,
             bg_brush,
             input_brush,
             font_ui,
@@ -584,6 +643,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         SetWindowLongPtrW(hwnd_cmd, GWLP_USERDATA, raw_ptr);
         SetWindowLongPtrW(hwnd_confirm, GWLP_USERDATA, raw_ptr);
         SetWindowLongPtrW(hwnd_settings, GWLP_USERDATA, raw_ptr);
+        SetWindowLongPtrW(hwnd_orb, GWLP_USERDATA, raw_ptr);
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -613,6 +673,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
 
         let ui = &*(raw_ptr as *const AppUiState);
         ui.sync_key_status();
+        ui.show_orb();
         ui.show_command_box();
         if !ui.settings.onboarded {
             let _ = ShowWindow(hwnd_settings, SW_SHOW);
@@ -1332,40 +1393,259 @@ unsafe fn load_or_create_victor_icon(hinst: windows::Win32::Foundation::HINSTANC
         {
             return (icon, false);
         }
-        // Programmatic 16x16 dark + #ff5722 "V/" icon fallback (for dev runs without victor.res).
+        // Exact 16x16 logo fallback (for dev runs without victor.res).
         const W: usize = 16;
         const H: usize = 16;
-        let mut xor = [0u8; W * H * 4]; // BGRA
-        let mut and = [0u8; (W / 8) * H];
-        for y in 0..H {
-            for x in 0..W {
-                let border = x == 0 || y == 0 || x == W - 1 || y == H - 1;
-                let v_arm = ((3..=11).contains(&y)
-                    && ((x as isize - (3 + (y as isize - 3) / 3)).abs() <= 1
-                        || (x as isize - (10 - (y as isize - 3) / 3)).abs() <= 1))
-                    && !(y < 5 && x == 6);
-                let slash = (3..=12).contains(&y) && ((x as isize) - (13 - (y as isize - 3) / 4)) == 0 && x >= 10;
-                let (b, g, r, a) = if border || slash {
-                    (34u8, 87u8, 255u8, 255u8)
-                } else if v_arm {
-                    (230u8, 237u8, 239u8, 255u8)
-                } else {
-                    (16u8, 13u8, 12u8, 255u8)
-                };
-                let idx = (y * W + x) * 4;
-                xor[idx] = b;
-                xor[idx + 1] = g;
-                xor[idx + 2] = r;
-                xor[idx + 3] = a;
-            }
-        }
-        and.fill(0);
-        if let Ok(icon) = CreateIcon(Some(hinst), W as i32, H as i32, 1, 32, and.as_ptr(), xor.as_ptr())
+        let and = [0u8; (W / 8) * H];
+        if LOGO_16_BGRA.len() == W * H * 4
+            && let Ok(icon) = CreateIcon(Some(hinst), W as i32, H as i32, 1, 32, and.as_ptr(), LOGO_16_BGRA.as_ptr())
             && !icon.is_invalid()
         {
             return (icon, true);
         }
         (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false)
+    }
+}
+
+fn render_orb_layered(st: &AppUiState) {
+    unsafe {
+        let size = ORB_SIZE as usize;
+        let cx = (size as f32) * 0.5;
+        let cy = (size as f32) * 0.5;
+
+        let active_speak = st.orb_model_speaking || st.orb_user_speaking || st.mic_holding;
+        let t = (st.orb_phase as f32) * 0.22;
+        let wave = t.sin() * 0.5 + 0.5; // 0..1 smooth pulse
+
+        let halo_alpha_max: f32 = if active_speak {
+            160.0 + 85.0 * wave
+        } else if st.live_on {
+            70.0 + 55.0 * wave
+        } else {
+            0.0
+        };
+        let outer_r: f32 = if active_speak {
+            37.0 + 4.5 * wave
+        } else if st.live_on {
+            35.5 + 1.5 * wave
+        } else {
+            34.5
+        };
+        let disc_r: f32 = if active_speak { 33.5 + 1.2 * wave } else { 33.0 };
+        let logo_draw: f32 = if active_speak { 58.0 + 6.0 * wave } else { 58.0 };
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: ORB_SIZE,
+                biHeight: -ORB_SIZE, // top-down DIB matching LOGO_64_BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        }
+        let prev = SelectObject(mem_dc, dib.into());
+        let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), size * size * 4);
+
+        let logo_half = logo_draw * 0.5;
+        for y in 0..size {
+            for x in 0..size {
+                let dx = (x as f32) + 0.5 - cx;
+                let dy = (y as f32) + 0.5 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+
+                let mut out_b = 0.0f32;
+                let mut out_g = 0.0f32;
+                let mut out_r = 0.0f32;
+                let mut out_a = 0.0f32;
+
+                // Soft glowing outer emerald ring when Live/speaking
+                if halo_alpha_max > 0.0 && dist >= disc_r - 2.0 && dist <= outer_r + 2.0 {
+                    let ring_mid = (disc_r + outer_r) * 0.5;
+                    let ring_w = ((outer_r - disc_r) * 0.5).max(1.2) + 1.4;
+                    let fall = (1.0 - ((dist - ring_mid).abs() / ring_w)).clamp(0.0, 1.0);
+                    let a = (halo_alpha_max * fall) / 255.0;
+                    // #22c55e bright emerald (model speaking) or #34d399 (listening/user)
+                    let (rr, gg, bb) = if st.orb_model_speaking {
+                        (74.0, 222.0, 128.0)
+                    } else {
+                        (34.0, 197.0, 94.0)
+                    };
+                    out_r = rr * a;
+                    out_g = gg * a;
+                    out_b = bb * a;
+                    out_a = a;
+                }
+
+                // Translucent obsidian circular badge backing
+                if dist <= disc_r + 0.8 {
+                    let cov = (disc_r + 0.8 - dist).clamp(0.0, 1.0);
+                    let badge_a = cov * 0.88;
+                    let edge_border = if dist >= disc_r - 1.5 {
+                        if st.live_on { (52.0, 211.0, 153.0) } else { (72.0, 84.0, 96.0) }
+                    } else {
+                        (12.0, 13.0, 16.0)
+                    };
+                    let inv = 1.0 - badge_a;
+                    out_r = edge_border.0 * badge_a + out_r * inv;
+                    out_g = edge_border.1 * badge_a + out_g * inv;
+                    out_b = edge_border.2 * badge_a + out_b * inv;
+                    out_a = badge_a + out_a * inv;
+                }
+
+                // Composite centered 64x64 transparent emblem (nearest/bilinear blend)
+                if LOGO_64_BGRA.len() == 64 * 64 * 4 {
+                    let lx = ((x as f32 + 0.5) - (cx - logo_half)) * (64.0 / logo_draw);
+                    let ly = ((y as f32 + 0.5) - (cy - logo_half)) * (64.0 / logo_draw);
+                    if (0.0..63.0).contains(&lx) && (0.0..63.0).contains(&ly) {
+                        let ix = lx as usize;
+                        let iy = ly as usize;
+                        let fx = lx - ix as f32;
+                        let fy = ly - iy as f32;
+                        let sample = |sx: usize, sy: usize, c: usize| -> f32 {
+                            LOGO_64_BGRA[(sy * 64 + sx) * 4 + c] as f32
+                        };
+                        let lerp4 = |c: usize| -> f32 {
+                            let p00 = sample(ix, iy, c);
+                            let p10 = sample(ix + 1, iy, c);
+                            let p01 = sample(ix, iy + 1, c);
+                            let p11 = sample(ix + 1, iy + 1, c);
+                            let top = p00 + (p10 - p00) * fx;
+                            let bot = p01 + (p11 - p01) * fx;
+                            top + (bot - top) * fy
+                        };
+                        let sb = lerp4(0);
+                        let sg = lerp4(1);
+                        let sr = lerp4(2);
+                        let sa = (lerp4(3) / 255.0).clamp(0.0, 1.0);
+                        if sa > 0.0 {
+                            let inv = 1.0 - sa;
+                            out_b = sb + out_b * inv;
+                            out_g = sg + out_g * inv;
+                            out_r = sr + out_r * inv;
+                            out_a = sa + out_a * inv;
+                        }
+                    }
+                }
+
+                let idx = (y * size + x) * 4;
+                dst[idx] = out_b.clamp(0.0, 255.0) as u8;
+                dst[idx + 1] = out_g.clamp(0.0, 255.0) as u8;
+                dst[idx + 2] = out_r.clamp(0.0, 255.0) as u8;
+                dst[idx + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(st.hwnd_orb, &mut rc);
+        let dst_pt = POINT { x: rc.left, y: rc.top };
+        let win_sz = SIZE { cx: ORB_SIZE, cy: ORB_SIZE };
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            st.hwnd_orb,
+            Some(screen_dc),
+            Some(&dst_pt),
+            Some(&win_sz),
+            Some(mem_dc),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+
+        SelectObject(mem_dc, prev);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+}
+
+unsafe extern "system" fn orb_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppUiState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_TIMER if wparam.0 == ORB_PULSE_TIMER => {
+                st.orb_phase = st.orb_phase.wrapping_add(1);
+                render_orb_layered(st);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let mut cur = POINT::default();
+                let _ = GetCursorPos(&mut cur);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                st.orb_drag = Some((cur, POINT { x: rc.left, y: rc.top }));
+                SetCapture(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                if let Some((start_cur, start_win)) = st.orb_drag {
+                    let mut cur = POINT::default();
+                    let _ = GetCursorPos(&mut cur);
+                    let dx = cur.x - start_cur.x;
+                    let dy = cur.y - start_cur.y;
+                    if dx.abs() > 4 || dy.abs() > 4 {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            start_win.x + dx,
+                            start_win.y + dy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let dragged = st.orb_drag.take().is_some_and(|(s, _)| {
+                    let mut cur = POINT::default();
+                    let _ = GetCursorPos(&mut cur);
+                    (cur.x - s.x).abs() > 5 || (cur.y - s.y).abs() > 5
+                });
+                let _ = ReleaseCapture();
+                if !dragged {
+                    if IsWindowVisible(st.hwnd_cmd).as_bool() {
+                        let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                    } else {
+                        st.show_command_box();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                show_tray_menu(st.hwnd_host, st);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
     }
 }
 
@@ -1452,6 +1732,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             WM_HOTKEY if wparam.0 as i32 == HOTKEY_TOGGLE_ID => {
                 if IsWindowVisible(st.hwnd_cmd).as_bool() && GetForegroundWindow() == st.hwnd_cmd {
                     let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                    st.show_orb();
                 } else {
                     st.show_command_box();
                 }
@@ -1478,6 +1759,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     IDM_OPEN => st.show_command_box(),
                     IDM_LIVE => {
                         st.live_on = !st.live_on;
+                        if st.live_on {
+                            st.enter_live_orb();
+                        } else {
+                            st.orb_user_speaking = false;
+                            st.orb_model_speaking = false;
+                            st.show_orb();
+                        }
                         let _ = st.cmd_tx.send(GuiCommand::ToggleLive {
                             on: st.live_on,
                             provider: None,
@@ -1634,7 +1922,12 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
         GuiEvent::LiveState(ls) => {
             st.live_on = ls.on;
             st.sync_live_button();
-            if !ls.on {
+            if ls.on {
+                st.enter_live_orb();
+            } else {
+                st.orb_user_speaking = false;
+                st.orb_model_speaking = false;
+                st.show_orb();
                 st.restore_after_drive();
             }
             st.push_log(&format!(
@@ -1655,7 +1948,17 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
                 st.push_log(&format!("[live {tag}] {}", tr.text));
             }
         }
-        GuiEvent::LiveActivity(_) | GuiEvent::FrameHold(_) => {}
+        GuiEvent::LiveActivity(act) => {
+            if matches!(act.who, freefall_client_core::protocol::Speaker::User) {
+                st.orb_user_speaking = act.active;
+            } else {
+                st.orb_model_speaking = act.active;
+            }
+            if unsafe { IsWindowVisible(st.hwnd_orb).as_bool() } {
+                render_orb_layered(st);
+            }
+        }
+        GuiEvent::FrameHold(_) => {}
         GuiEvent::Status(msg) => {
             st.status_text = msg.clone();
             st.sync_tray_tip();
@@ -1692,6 +1995,7 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_DRAWITEM => draw_victor_button(st, lparam),
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                st.show_orb();
                 LRESULT(0)
             }
             WM_COMMAND => {
@@ -1705,10 +2009,19 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             let label = HSTRING::from(if st.mic_holding { "Stop Mic" } else { "PTT Mic" });
                             let _ = SetWindowTextW(btn, &label);
                         }
+                        st.show_orb();
                         let _ = st.cmd_tx.send(GuiCommand::SetMic(st.mic_holding));
                     }
                     IDC_LIVE_BTN => {
                         st.live_on = !st.live_on;
+                        st.sync_live_button();
+                        if st.live_on {
+                            st.enter_live_orb();
+                        } else {
+                            st.orb_user_speaking = false;
+                            st.orb_model_speaking = false;
+                            st.show_orb();
+                        }
                         let _ = st.cmd_tx.send(GuiCommand::ToggleLive {
                             on: st.live_on,
                             provider: None,
@@ -1739,7 +2052,10 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     IDC_STOP_BTN => {
                         st.live_on = false;
+                        st.orb_user_speaking = false;
+                        st.orb_model_speaking = false;
                         st.sync_live_button();
+                        st.show_orb();
                         st.restore_after_drive();
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                     }
