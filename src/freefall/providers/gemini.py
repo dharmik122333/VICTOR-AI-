@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import AsyncIterator, Sequence
 
@@ -84,6 +85,32 @@ def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
     return payload["generationConfig"].pop("thinkingConfig", None) is not None
 
 
+QUOTA_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+)
+
+
+def _is_quota_error(exc: ProviderError) -> bool:
+    msg = str(exc).lower()
+    return (
+        msg.startswith("http 429 from ")
+        or "resource_exhausted" in msg
+        or "exceeded your current quota" in msg
+        or "quota" in msg
+    )
+
+
+def _next_quota_fallback(tried: set[str]) -> str | None:
+    if os.environ.get("FREEFALL_NO_FALLBACK") == "1":
+        return None
+    for cand in QUOTA_FALLBACK_MODELS:
+        if cand not in tried:
+            return cand
+    return None
+
+
 class GeminiProvider:
     supports_images = True
     supports_audio_in = True  # via inline audio parts; the MVP streams text only
@@ -96,6 +123,7 @@ class GeminiProvider:
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url
+        self._thinking_mode = thinking
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
         self.timing = StreamTiming()
@@ -115,6 +143,7 @@ class GeminiProvider:
         self.timing = StreamTiming()
         payload = build_payload(messages, images, max_tokens, self.thinking)
         retried = False
+        tried: set[str] = {self.model}
         while True:
             yielded = False
             try:
@@ -152,6 +181,17 @@ class GeminiProvider:
                     retried = True
                     self.timing = StreamTiming()
                     continue
+                if not yielded and _is_quota_error(exc):
+                    if next_model := _next_quota_fallback(tried):
+                        tried.add(next_model)
+                        self.model = next_model
+                        self.name = f"gemini:{next_model}"
+                        if self._thinking_mode == "auto":
+                            self.thinking = default_thinking(next_model)
+                        url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
+                        payload = build_payload(messages, images, max_tokens, self.thinking)
+                        self.timing = StreamTiming()
+                        continue
                 raise
             if retried and yielded:
                 self.thinking = None

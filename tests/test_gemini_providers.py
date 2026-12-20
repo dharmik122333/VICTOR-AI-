@@ -908,3 +908,57 @@ def test_live_setup_timeout_closes_socket_and_raises_provider_error():
         assert session._ws is None
 
     asyncio.run(_run())
+
+
+def test_gemini_planner_falls_back_on_http_429_quota(monkeypatch):
+    from freefall.providers.gemini import GeminiProvider
+
+    monkeypatch.delenv("FREEFALL_NO_FALLBACK", raising=False)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if "gemini-2.5-flash:" in request.url.path:
+            return httpx.Response(
+                429,
+                json={"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"}},
+            )
+        sse = b'data: {"candidates":[{"content":{"parts":[{"text":"done"}]}}]}\n\n'
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    with mock_http(handler):
+        prov = GeminiProvider("gemini-2.5-flash", "k", "https://example.invalid/v1beta")
+
+        async def _run():
+            return [c async for c in prov.stream([Message("user", "hi")])]
+
+        chunks = asyncio.run(_run())
+        assert chunks == ["done"]
+        assert prov.model == "gemini-3.5-flash-lite"
+        assert prov.name == "gemini:gemini-3.5-flash-lite"
+    assert len(calls) == 2
+
+
+def test_gemini_live_backend_falls_back_on_quota_connect(monkeypatch):
+    from freefall.live.gemini import GeminiLiveBackend
+
+    monkeypatch.delenv("FREEFALL_NO_FALLBACK", raising=False)
+    tried: list[str] = []
+
+    class FakeSession:
+        def __init__(self, *, model, **_kw):
+            self.model = model
+            self.state = type("S", (), {"reconnect_count": 0})()
+            self.last_send_at = None
+
+        async def connect(self):
+            tried.append(self.model)
+            if self.model == "gemini-4-live":
+                raise ProviderError("Gemini Live WebSocket closed (code=1011, reason=exceeded quota)")
+
+    monkeypatch.setattr("freefall.live.gemini.GeminiLiveSession", FakeSession)
+    backend = GeminiLiveBackend("gemini-4-live", api_key="k")
+    asyncio.run(backend.connect("sys", []))
+    assert tried == ["gemini-4-live", "gemini-3.8-live"]
+    assert backend.model == "gemini-3.8-live"
+

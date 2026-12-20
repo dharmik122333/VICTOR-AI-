@@ -18,6 +18,58 @@ use serde::{Deserialize, Serialize};
 pub const CONFIRM_GRACE_SECS: f64 = 0.5;
 pub const MAX_HISTORY: usize = 200;
 
+pub const PLANNER_PRESETS: &[&str] = &[
+    "gemini:gemini-3.5-flash-lite",
+    "gemini:gemini-3.1-flash-lite",
+    "gemini:gemini-4-hydrogen",
+    "openrouter:nvidia/nemotron-3.5-super-vl:free",
+    "openrouter:anthropic/claude-haiku-5.5",
+    "ollama:qwen2.5vl:7b",
+    "openai:gpt-6-luna",
+    "anthropic:claude-sonnet-4-6",
+    "chatgpt:",
+];
+
+pub const LIVE_PRESETS: &[&str] = &[
+    "gemini-live:gemini-4-live",
+    "gemini-live:gemini-3.8-live",
+    "gemini-live:gemini-3-flash-live",
+    "gemini-live:gemini-live-1",
+    "openai-realtime:gpt-realtime",
+];
+
+pub const STT_PRESETS: &[&str] = &[
+    "off",
+    "openai:gpt-4o-mini-transcribe",
+    "parakeet:v3",
+];
+
+/// Compare dotted versions like `v0.4.0` > `0.3.0`.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u32>().ok())
+            .take(4)
+            .collect()
+    };
+    let a = parse(current);
+    let b = parse(latest);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    for i in 0..a.len().max(b.len()) {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if bv != av {
+            return bv > av;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfirmPrompt {
     pub confirm_id: String,
@@ -269,6 +321,7 @@ pub enum GuiCommand {
         drive_consent: bool,
         drawings_visible: bool,
         speak_live: bool,
+        confirmations: bool,
     },
     StopAll,
     Quit,
@@ -288,6 +341,10 @@ pub enum GuiEvent {
     LiveActivity(LiveActivity),
     FrameHold(bool),
     Status(String),
+    AsyncNote {
+        key_status: Option<String>,
+        log: String,
+    },
 }
 
 pub struct GuiSessionBridge {
@@ -416,6 +473,10 @@ mod tests {
         assert_eq!(api_key_env_for_provider("gemini:gemini-3.5-flash-lite"), Some("GEMINI_API_KEY"));
         assert_eq!(api_key_env_for_provider("openrouter:foo"), Some("OPENROUTER_API_KEY"));
         assert_eq!(api_key_env_for_provider("ollama:qwen2.5vl"), None);
+        assert!(is_newer_version("0.3.0", "v0.3.1"));
+        assert!(is_newer_version("0.3.0", "v0.4.0"));
+        assert!(!is_newer_version("0.3.0", "v0.3.0"));
+        assert!(!is_newer_version("0.3.0", "v0.2.9"));
 
         let hpath = tmp.join("history.json");
         let list = append_history_to(

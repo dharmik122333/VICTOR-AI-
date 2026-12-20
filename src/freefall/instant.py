@@ -53,7 +53,9 @@ _TASKY = re.compile(
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
-_POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+_POLITE = re.compile(
+    r"^(?:please\s+|hey\s+(?:freefall|victor)[,\s]+|(?:freefall|victor)[,\s]+|can you\s+|could you\s+)+", re.I
+)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
@@ -92,6 +94,48 @@ _SHORTCUT_PHRASES = {
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
+
+_MEDIA_PHRASES = {
+    "volume_up": r"(?:turn\s+)?volume\s+up|louder|turn\s+it\s+up",
+    "volume_down": r"(?:turn\s+)?volume\s+down|quieter|turn\s+it\s+down",
+    "mute": r"(?:mute|unmute)(?:\s+(?:volume|audio|sound))?",
+    "play_pause": r"play[\s/-]+pause|(?:pause|resume)\s+(?:music|audio|media|playback|song|video)",
+    "next_track": r"(?:next|skip)\s+(?:track|song)",
+    "prev_track": r"(?:prev|previous)\s+(?:track|song)",
+}
+_MEDIA = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _MEDIA_PHRASES.items()) + ")$", re.I)
+
+_WIN_SYSTEM_PHRASES = {
+    "maximize": r"maximize(?:\s+(?:the\s+|this\s+)?window)?|full[\s-]+screen\s+window",
+    "minimize": r"minimize(?:\s+(?:the\s+|this\s+)?window)?",
+    "snap_left": r"(?:snap|tile)(?:\s+(?:the\s+|this\s+)?window)?\s+left",
+    "snap_right": r"(?:snap|tile)(?:\s+(?:the\s+|this\s+)?window)?\s+right",
+    "show_desktop": r"show\s+(?:the\s+)?desktop|hide\s+all\s+windows",
+    "screenshot": r"(?:take\s+(?:a\s+)?)?screenshot|snip\s+screen",
+    "switch_window": r"(?:switch|next)\s+window",
+}
+_WIN_SYSTEM = re.compile(
+    "^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _WIN_SYSTEM_PHRASES.items()) + ")$", re.I
+)
+
+_MEDIA_KEYS: dict[str, tuple[str, ...]] = {
+    "volume_up": ("volumeup",),
+    "volume_down": ("volumedown",),
+    "mute": ("mute",),
+    "play_pause": ("mediaplaypause",),
+    "next_track": ("medianext",),
+    "prev_track": ("mediaprev",),
+}
+
+_WIN_SYSTEM_KEYS: dict[str, tuple[str, ...]] = {
+    "maximize": ("win", "up"),
+    "minimize": ("win", "down"),
+    "snap_left": ("win", "left"),
+    "snap_right": ("win", "right"),
+    "show_desktop": ("win", "d"),
+    "screenshot": ("win", "shift", "s"),
+    "switch_window": ("alt", "tab"),
+}
 # These keys mean something else outside a browser: cmd+r is Run in Xcode and
 # Reply in Mail, cmd+[ outdents in code editors, cmd+t opens the Fonts panel
 # in Mail, cmd+f finds in the source, not on a page. They run locally only
@@ -253,13 +297,20 @@ def match(
         # Dictation and some keyboards send decomposed accents ("atra" plus a
         # combining acute), which the phrases below never match. Normalise
         # only this copy: the text that gets typed must stay as it was sent.
-        m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
+        norm_low = unicodedata.normalize("NFC", low).lstrip("¡¿").strip()
+        m = _SHORTCUT.match(norm_low)
         if m and m.lastgroup:
             if m.lastgroup in BROWSER_ONLY and not is_browser(app):
                 # Not here, and not as anything else either: "open the find
                 # bar" must not become `open "find bar"`.
                 return None
             return Intent("press", keys=_shortcut_keys(m.lastgroup, platform))
+        if mm := _MEDIA.match(norm_low):
+            if mm.lastgroup:
+                return Intent("press", keys=_MEDIA_KEYS[mm.lastgroup])
+        if resolve_platform(platform) == "windows" and (wm := _WIN_SYSTEM.match(norm_low)):
+            if wm.lastgroup:
+                return Intent("press", keys=_WIN_SYSTEM_KEYS[wm.lastgroup])
 
     if verb == "type" and rest:
         q = _quoted(rest)

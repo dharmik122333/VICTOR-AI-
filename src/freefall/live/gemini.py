@@ -10,6 +10,7 @@ resumption (past the 10-minute socket cap and the 120 s idle close).
 from __future__ import annotations
 
 import base64
+import os
 from typing import Any, AsyncIterator, Sequence
 
 from ..providers.gemini_live import (
@@ -84,16 +85,40 @@ class GeminiLiveBackend:
         self.session: GeminiLiveSession | None = None
         self.frames_sent = 0
 
+    QUOTA_FALLBACK_LIVE: tuple[str, ...] = (
+        "gemini-4-live",
+        "gemini-3.8-live",
+        "gemini-3-flash-live",
+        "gemini-live-1",
+    )
+
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
-        self.session = GeminiLiveSession(
-            model=self.model,
-            api_key=self._key,
-            base_url=self.base_url,
-            config=self.config,
-            system_instruction=system,
-            tools=tools,
-        )
-        await self.session.connect()
+        tried: set[str] = set()
+        while True:
+            tried.add(self.model)
+            self.session = GeminiLiveSession(
+                model=self.model,
+                api_key=self._key,
+                base_url=self.base_url,
+                config=self.config,
+                system_instruction=system,
+                tools=tools,
+            )
+            try:
+                await self.session.connect()
+                return
+            except ProviderError as exc:
+                msg = str(exc).lower()
+                is_quota = any(k in msg for k in ("quota", "resource_exhausted", "429", "1011"))
+                nxt = (
+                    None
+                    if (not is_quota or os.environ.get("FREEFALL_NO_FALLBACK") == "1")
+                    else next((m for m in self.QUOTA_FALLBACK_LIVE if m not in tried), None)
+                )
+                if nxt is None:
+                    raise
+                self.model = nxt
+                self.name = f"gemini-live:{nxt}"
 
     @property
     def reconnects(self) -> int:

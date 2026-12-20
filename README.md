@@ -48,12 +48,12 @@
 ## Windows Installation (Step-by-Step)
 
 ### Fastest Way (No Git, Python, or Rust Needed)
-Download the portable Windows x64 zip directly (`37.3 MB`, bundled with signed Python `3.13.17` + static-CRT `Victor AI.exe`):
+Download the portable Windows x64 zip directly (`37.4 MB`, bundled with signed Python `3.13.17` + static-CRT `Victor AI.exe`):
 - Build/package locally anytime with:
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\scripts\build-victor-dist.ps1
   ```
-- Or deploy [`website/`](website/index.html) straight to **Vercel** ([vercel.json](vercel.json)) or **Render** ([render.yaml](render.yaml)) so anyone can download **`Victor-AI-Windows-x64.zip`** in one click, unzip, double-click **`Victor AI.exe`** (zero console window), click **Get Free Key**, paste their API key inside **Victor Setup**, and optionally hit **Pin Shortcut** for Desktop/Start Menu icons.
+- Or deploy [`website/`](website/index.html) straight to **Vercel** ([vercel.json](vercel.json)) or **Render** ([render.yaml](render.yaml)) so anyone can download **`Victor-AI-Windows-x64.zip`** in one click, unzip, double-click **`Victor AI.exe`** (custom `V/` icon + zero console window), click **Get Free Key** & **Test Key** inside dark-mode **Victor Setup**, and optionally hit **Pin Shortcut** for Desktop/Start Menu icons. Includes preset model dropdowns, automatic Gemini quota fallback, instant 0-LLM Windows media/window shortcuts, and in-app **Check Updates**.
 
 ### Developer Build From Source
 Follow these exact steps if you want to develop or compile from source on Windows 10 or Windows 11 (~2–3 minutes).

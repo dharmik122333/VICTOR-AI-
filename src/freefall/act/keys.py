@@ -91,6 +91,9 @@ KEY_CODES: dict[str, int] = {
     "volumeup": 72,
     "volumedown": 73,
     "mute": 74,
+    "mediaplaypause": 179,
+    "medianext": 176,
+    "mediaprev": 177,
     # modifiers
     "cmd": 55,
     "shift": 56,
@@ -147,6 +150,9 @@ ALIASES: dict[str, str] = {
     "backtick": "`",
     "grave": "`",
     "plus": "+",
+    "playpause": "mediaplaypause",
+    "nexttrack": "medianext",
+    "prevtrack": "mediaprev",
 }
 
 MODIFIER_FLAGS: dict[str, int] = {

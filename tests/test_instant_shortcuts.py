@@ -186,3 +186,33 @@ def test_typed_text_is_not_normalised(body):
         got = instant.match(text, platform="macos", app="Safari")
         assert got is not None and got.kind == "type", text
         assert got.text == body, (text, got.text)
+
+
+@pytest.mark.parametrize(
+    "text, expected_keys",
+    [
+        ("Hey Victor, volume up", ("volumeup",)),
+        ("volume down", ("volumedown",)),
+        ("mute", ("mute",)),
+        ("play pause", ("mediaplaypause",)),
+        ("next track", ("medianext",)),
+        ("previous track", ("mediaprev",)),
+        ("maximize window", ("win", "up")),
+        ("minimize", ("win", "down")),
+        ("snap left", ("win", "left")),
+        ("snap window right", ("win", "right")),
+        ("show desktop", ("win", "d")),
+        ("take screenshot", ("win", "shift", "s")),
+        ("switch window", ("alt", "tab")),
+    ],
+)
+def test_windows_media_and_window_shortcuts_match_without_model(monkeypatch, text, expected_keys):
+    as_brain_host(monkeypatch, "windows")
+    got = instant.match(text, platform="windows", app=None)
+    assert got is not None and got.kind == "press", text
+    assert got.keys == expected_keys, text
+    line = instant.plan(got, 1280, 720)
+    cmd = parse_line(line[0], width=1280, height=720)
+    verdict = asyncio.run(SafetyGate(platform="windows").check(cmd)).action
+    assert verdict in {"allow", "confirm"}, (line, verdict)
+

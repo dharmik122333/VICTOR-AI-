@@ -18,13 +18,16 @@ use freefall_client_core::protocol::{ConfirmReply, Mode};
 use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, FF_SWISS,
-    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject,
+    DRAW_TEXT_FORMAT, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect,
+    FrameRect, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_RETURN,
@@ -34,26 +37,27 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
-    CB_RESETCONTENT, CB_SETCURSEL, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetCursorPos, GetDlgItem, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA,
-    HWND_TOPMOST, IDI_APPLICATION, IsDialogMessageW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SendMessageW, SetForegroundWindow, SetTimer,
+    CB_RESETCONTENT, CB_SETCURSEL, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetCursorPos,
+    GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDI_APPLICATION, IsDialogMessageW,
+    IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LoadIconW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::brain;
 use crate::gui::{
-    ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, api_key_env_for_provider,
-    append_history_to, brain_config_path, gui_history_path, gui_settings_path, home_dir, load_history_from,
-    load_settings_from, save_settings_to, write_brain_toml_fields,
+    ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, LIVE_PRESETS, PLANNER_PRESETS,
+    STT_PRESETS, api_key_env_for_provider, append_history_to, brain_config_path, gui_history_path,
+    gui_settings_path, home_dir, is_newer_version, load_history_from, load_settings_from, save_settings_to,
+    write_brain_toml_fields,
 };
 use crate::win;
 use crate::win::audio::WinAudio;
@@ -102,6 +106,9 @@ const IDC_SET_APIKEY: isize = 1216;
 const IDC_SET_GETKEY_BTN: isize = 1219;
 const IDC_SET_SHORTCUT_BTN: isize = 1220;
 const IDC_SET_KEYSTATUS: isize = 1221;
+const IDC_SET_TESTKEY_BTN: isize = 1222;
+const IDC_SET_UPDATE_BTN: isize = 1223;
+const IDC_SET_VOICE_BTN: isize = 1224;
 
 // Tray Menu IDs
 const IDM_OPEN: usize = 2001;
@@ -120,11 +127,26 @@ const IDM_QUIT: usize = 2013;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
+const BS_OWNERDRAW_U32: u32 = 0x000B;
+const CBS_DROPDOWN_U32: u32 = 0x0002;
 const CBS_DROPDOWNLIST_U32: u32 = 0x0003;
 const LBS_NOTIFY_U32: u32 = 0x0001;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_SCROLLCARET_MSG: u32 = 0x00B7;
 const EM_REPLACESEL_MSG: u32 = 0x00C2;
+
+// Website-matched obsidian + #ff5722 palette (COLORREF is 0x00BBGGRR)
+const CLR_BG_DARK: u32 = 0x0010_0D0C; // #0c0d10
+const CLR_BG_INPUT: u32 = 0x001F_1816; // #16181f
+const CLR_BG_BTN: u32 = 0x002B_2320; // #20232b
+const CLR_BG_BTN_PRESS: u32 = 0x003A_302B;
+const CLR_ACCENT_ORANGE: u32 = 0x0022_57FF; // #ff5722
+const CLR_ACCENT_ORANGE_PRESS: u32 = 0x001B_44D4;
+const CLR_ACCENT_GREEN: u32 = 0x004A_9E22; // #229e4a (Live active / Approve)
+const CLR_ACCENT_RED: u32 = 0x002A_22A6; // #a6222a (Stop / Deny)
+const CLR_BORDER: u32 = 0x0040_342E;
+const CLR_TEXT_MAIN: u32 = 0x00E6_EDEF; // #efede6
+const CLR_TEXT_MUTED: u32 = 0x00A6_9B90;
 
 struct AppUiState {
     settings: GuiSettings,
@@ -133,6 +155,7 @@ struct AppUiState {
     history_path: PathBuf,
     history: Vec<HistoryItem>,
     cmd_tx: Sender<GuiCommand>,
+    ev_tx: Sender<GuiEvent>,
     ev_rx: Receiver<GuiEvent>,
     confirm_replies: Arc<Mutex<VecDeque<ConfirmReply>>>,
     active_confirm: Option<ConfirmPrompt>,
@@ -153,6 +176,8 @@ struct AppUiState {
     input_brush: HBRUSH,
     font_ui: HFONT,
     font_bold: HFONT,
+    app_icon: HICON,
+    owns_icon: bool,
 }
 
 impl AppUiState {
@@ -176,6 +201,7 @@ impl AppUiState {
             if let Ok(btn) = GetDlgItem(Some(self.hwnd_cmd), IDC_LIVE_BTN as i32) {
                 let label = HSTRING::from(if self.live_on { "Stop Live" } else { "Live" });
                 let _ = SetWindowTextW(btn, &label);
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(btn), None, false);
             }
         }
     }
@@ -372,6 +398,7 @@ impl AppUiState {
             drive_consent: self.settings.drive_consent,
             drawings_visible: self.settings.drawings_visible,
             speak_live: self.settings.speak_live,
+            confirmations: self.settings.confirmations,
         });
         self.sync_tray_tip();
     }
@@ -463,16 +490,20 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             w!("FreefallSettingsWnd"),
             w!("Victor Setup & History"),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            (sw - 540) / 2,
-            ((sh - 568) / 2 - 40).max(24),
-            540,
-            568,
+            (sw - 560) / 2,
+            ((sh - 586) / 2 - 40).max(24),
+            560,
+            586,
             None,
             None,
             Some(hinst.into()),
             None,
         )
         .map_err(|e| format!("settings window: {e}"))?;
+
+        apply_dark_chrome(hwnd_cmd);
+        apply_dark_chrome(hwnd_confirm);
+        apply_dark_chrome(hwnd_settings);
 
         let font_ui = CreateFontW(
             -15,
@@ -506,8 +537,13 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             FF_SWISS.0 as u32,
             w!("Segoe UI"),
         );
-        let bg_brush = CreateSolidBrush(COLORREF(0x0022_1E1B)); // dark RGB(27, 30, 34) -> 0x00BBGGRR
-        let input_brush = CreateSolidBrush(COLORREF(0x002E_2925));
+        let bg_brush = CreateSolidBrush(COLORREF(CLR_BG_DARK));
+        let input_brush = CreateSolidBrush(COLORREF(CLR_BG_INPUT));
+        let (app_icon, owns_icon) = load_or_create_victor_icon(hinst.into());
+        for w in [hwnd_cmd, hwnd_settings] {
+            SendMessageW(w, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(app_icon.0 as isize)));
+            SendMessageW(w, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(app_icon.0 as isize)));
+        }
 
         build_cmd_controls(hwnd_cmd, hinst.into(), font_ui, font_bold, &settings);
         build_confirm_controls(hwnd_confirm, hinst.into(), font_ui, font_bold);
@@ -521,6 +557,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             history_path,
             history,
             cmd_tx: cmd_tx.clone(),
+            ev_tx: ev_tx.clone(),
             ev_rx,
             confirm_replies: Arc::clone(&confirm_replies),
             active_confirm: None,
@@ -539,6 +576,8 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             input_brush,
             font_ui,
             font_bold,
+            app_icon,
+            owns_icon,
         });
         let raw_ptr = Box::into_raw(state) as isize;
         SetWindowLongPtrW(hwnd_host, GWLP_USERDATA, raw_ptr);
@@ -546,7 +585,6 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         SetWindowLongPtrW(hwnd_confirm, GWLP_USERDATA, raw_ptr);
         SetWindowLongPtrW(hwnd_settings, GWLP_USERDATA, raw_ptr);
 
-        let app_icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd_host,
@@ -609,6 +647,9 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         let _ = DeleteObject(owned.input_brush.into());
         let _ = DeleteObject(owned.font_ui.into());
         let _ = DeleteObject(owned.font_bold.into());
+        if owned.owns_icon && !owned.app_icon.is_invalid() {
+            let _ = DestroyIcon(owned.app_icon);
+        }
     }
     Ok(())
 }
@@ -679,8 +720,8 @@ unsafe fn build_cmd_controls(
 ) {
     unsafe {
         child(hwnd, hinst, w!("STATIC"), "Victor — Idle", 0, 12, 12, 324, 22, IDC_STATUS_LBL, bold);
-        child(hwnd, hinst, w!("BUTTON"), "Settings", WS_TABSTOP.0, 342, 8, 80, 26, IDC_SETTINGS_BTN, font);
-        child(hwnd, hinst, w!("BUTTON"), "History", WS_TABSTOP.0, 428, 8, 76, 26, IDC_HISTORY_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Settings", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 342, 8, 80, 26, IDC_SETTINGS_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "History", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 428, 8, 76, 26, IDC_HISTORY_BTN, font);
 
         let mode_cb = child(
             hwnd,
@@ -715,8 +756,8 @@ unsafe fn build_cmd_controls(
             IDC_TARGET_COMBO,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Clear Ink", WS_TABSTOP.0, 312, 40, 92, 26, IDC_CLEAR_BTN, font);
-        child(hwnd, hinst, w!("BUTTON"), "Stop (Esc)", WS_TABSTOP.0, 410, 40, 94, 26, IDC_STOP_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Clear Ink", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 312, 40, 92, 26, IDC_CLEAR_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Stop (Esc)", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 410, 40, 94, 26, IDC_STOP_BTN, bold);
 
         child(
             hwnd,
@@ -731,9 +772,9 @@ unsafe fn build_cmd_controls(
             IDC_PROMPT_EDIT,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Send", WS_TABSTOP.0 | 0x0001 /* BS_DEFPUSHBUTTON */, 298, 76, 56, 28, IDC_SEND_BTN, bold);
-        child(hwnd, hinst, w!("BUTTON"), "PTT Mic", WS_TABSTOP.0, 360, 76, 66, 28, IDC_MIC_BTN, font);
-        child(hwnd, hinst, w!("BUTTON"), "Live", WS_TABSTOP.0, 432, 76, 72, 28, IDC_LIVE_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Send", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 298, 76, 56, 28, IDC_SEND_BTN, bold);
+        child(hwnd, hinst, w!("BUTTON"), "PTT Mic", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 360, 76, 66, 28, IDC_MIC_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Live", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 432, 76, 72, 28, IDC_LIVE_BTN, bold);
 
         child(
             hwnd,
@@ -761,8 +802,25 @@ unsafe fn build_confirm_controls(
         child(hwnd, hinst, w!("STATIC"), "Confirm Action", 0, 14, 10, 260, 20, 1100, bold);
         child(hwnd, hinst, w!("STATIC"), "10s", 0, 330, 10, 72, 20, IDC_CONFIRM_TIMER_LBL, font);
         child(hwnd, hinst, w!("STATIC"), "", 0, 14, 36, 392, 46, IDC_CONFIRM_TEXT, font);
-        child(hwnd, hinst, w!("BUTTON"), "Approve", WS_TABSTOP.0, 212, 92, 94, 30, IDC_CONFIRM_APPROVE, bold);
-        child(hwnd, hinst, w!("BUTTON"), "Deny (Esc)", WS_TABSTOP.0, 314, 92, 92, 30, IDC_CONFIRM_DENY, font);
+        child(hwnd, hinst, w!("BUTTON"), "Approve", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 212, 92, 94, 30, IDC_CONFIRM_APPROVE, bold);
+        child(hwnd, hinst, w!("BUTTON"), "Deny (Esc)", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 314, 92, 92, 30, IDC_CONFIRM_DENY, font);
+    }
+}
+
+unsafe fn populate_editable_combo(combo: HWND, current: &str, presets: &[&str]) {
+    unsafe {
+        let mut items: Vec<&str> = Vec::with_capacity(presets.len() + 1);
+        let cur = current.trim();
+        if !cur.is_empty() && !presets.iter().any(|p| p.eq_ignore_ascii_case(cur)) {
+            items.push(cur);
+        }
+        items.extend_from_slice(presets);
+        for item in items {
+            let s = HSTRING::from(item);
+            SendMessageW(combo, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(s.as_ptr() as isize)));
+        }
+        let cur_w = HSTRING::from(cur);
+        let _ = SetWindowTextW(combo, &cur_w);
     }
 }
 
@@ -774,35 +832,39 @@ unsafe fn build_settings_controls(
     s: &GuiSettings,
 ) {
     unsafe {
-        child(hwnd, hinst, w!("STATIC"), "Victor Windows Setup && Providers", 0, 16, 12, 400, 22, 1200, bold);
+        child(hwnd, hinst, w!("STATIC"), "Victor Windows Setup && Providers", 0, 16, 12, 420, 22, 1200, bold);
         child(hwnd, hinst, w!("STATIC"), "Planner Provider:", 0, 16, 44, 140, 22, 1210, font);
-        child(
+        let p_cb = child(
             hwnd,
             hinst,
-            w!("EDIT"),
-            &s.provider,
-            WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            w!("COMBOBOX"),
+            "",
+            CBS_DROPDOWN_U32 | WS_VSCROLL.0 | WS_TABSTOP.0,
             160,
             42,
-            348,
-            24,
+            368,
+            200,
             IDC_SET_PROVIDER,
             font,
         );
+        populate_editable_combo(p_cb, &s.provider, PLANNER_PRESETS);
+
         child(hwnd, hinst, w!("STATIC"), "Live Provider:", 0, 16, 74, 140, 22, 1217, font);
-        child(
+        let lp_cb = child(
             hwnd,
             hinst,
-            w!("EDIT"),
-            &s.live_provider,
-            WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            w!("COMBOBOX"),
+            "",
+            CBS_DROPDOWN_U32 | WS_VSCROLL.0 | WS_TABSTOP.0,
             160,
             72,
-            348,
-            24,
+            368,
+            180,
             IDC_SET_LIVE_PROVIDER,
             font,
         );
+        populate_editable_combo(lp_cb, &s.live_provider, LIVE_PRESETS);
+
         child(hwnd, hinst, w!("STATIC"), "API Key (optional):", 0, 16, 104, 140, 22, 1218, font);
         child(
             hwnd,
@@ -812,12 +874,14 @@ unsafe fn build_settings_controls(
             WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | 0x0020 /* ES_PASSWORD */,
             160,
             102,
-            246,
+            174,
             24,
             IDC_SET_APIKEY,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Get Free Key", WS_TABSTOP.0, 412, 102, 96, 24, IDC_SET_GETKEY_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Test Key", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 340, 102, 84, 24, IDC_SET_TESTKEY_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Get Free Key", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 430, 102, 98, 24, IDC_SET_GETKEY_BTN, bold);
+
         child(hwnd, hinst, w!("STATIC"), "Safety Decider:", 0, 16, 134, 140, 22, 1211, font);
         child(
             hwnd,
@@ -827,25 +891,27 @@ unsafe fn build_settings_controls(
             WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             160,
             132,
-            348,
+            368,
             24,
             IDC_SET_DECIDER,
             font,
         );
         child(hwnd, hinst, w!("STATIC"), "Speech STT:", 0, 16, 164, 140, 22, 1212, font);
-        child(
+        let stt_cb = child(
             hwnd,
             hinst,
-            w!("EDIT"),
-            &s.stt,
-            WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            w!("COMBOBOX"),
+            "",
+            CBS_DROPDOWN_U32 | WS_VSCROLL.0 | WS_TABSTOP.0,
             160,
             162,
-            348,
-            24,
+            264,
+            160,
             IDC_SET_STT,
             font,
         );
+        populate_editable_combo(stt_cb, &s.stt, STT_PRESETS);
+        child(hwnd, hinst, w!("BUTTON"), "Voice Pack", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 430, 162, 98, 24, IDC_SET_VOICE_BTN, font);
 
         let c_drive = child(
             hwnd,
@@ -923,9 +989,10 @@ unsafe fn build_settings_controls(
             Some(WPARAM(usize::from(s.confirmations))),
             Some(LPARAM(0)),
         );
-        child(hwnd, hinst, w!("BUTTON"), "Save Settings", WS_TABSTOP.0, 16, 308, 126, 28, IDC_SET_SAVE_BTN, bold);
-        child(hwnd, hinst, w!("BUTTON"), "Pin Shortcut", WS_TABSTOP.0, 148, 308, 118, 28, IDC_SET_SHORTCUT_BTN, font);
-        child(hwnd, hinst, w!("STATIC"), "", 0, 274, 314, 234, 20, IDC_SET_KEYSTATUS, font);
+        child(hwnd, hinst, w!("BUTTON"), "Save Settings", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 16, 308, 118, 28, IDC_SET_SAVE_BTN, bold);
+        child(hwnd, hinst, w!("BUTTON"), "Pin Shortcut", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 140, 308, 108, 28, IDC_SET_SHORTCUT_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Check Updates", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 254, 308, 114, 28, IDC_SET_UPDATE_BTN, font);
+        child(hwnd, hinst, w!("STATIC"), "", 0, 376, 314, 164, 20, IDC_SET_KEYSTATUS, font);
 
         child(hwnd, hinst, w!("STATIC"), "Recent History", 0, 16, 348, 200, 20, 1213, bold);
         child(
@@ -936,12 +1003,12 @@ unsafe fn build_settings_controls(
             WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY_U32 | WS_TABSTOP.0,
             16,
             372,
-            492,
-            96,
+            512,
+            106,
             IDC_HIST_LIST,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Replay Selected", WS_TABSTOP.0, 16, 476, 140, 28, IDC_HIST_REPLAY_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Replay Selected", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 16, 488, 144, 28, IDC_HIST_REPLAY_BTN, font);
     }
 }
 
@@ -1017,10 +1084,358 @@ unsafe fn combo_selected_text(combo: HWND) -> Option<String> {
     }
 }
 
+fn find_python_for_helper() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(py) = brain::bundled_python(&exe)
+    {
+        return py;
+    }
+    PathBuf::from("python")
+}
+
+fn emit_async_note(host_hwnd: isize, tx: &Sender<GuiEvent>, key_status: Option<String>, log: String) {
+    let _ = tx.send(GuiEvent::AsyncNote { key_status, log });
+    unsafe {
+        let _ = PostMessageW(Some(HWND(host_hwnd as _)), WM_APP_WORKER_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn spawn_key_test(host_hwnd: isize, tx: Sender<GuiEvent>, provider: String, typed_key: String) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    thread::spawn(move || {
+        let env_var = api_key_env_for_provider(&provider);
+        let resolved_key = if !typed_key.is_empty() {
+            typed_key
+        } else if let Some(v) = env_var {
+            std::env::var(v).unwrap_or_default().trim().to_string()
+        } else {
+            String::new()
+        };
+        let vendor = provider.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        let py = find_python_for_helper();
+        let script = r#"
+import os, sys, urllib.request, urllib.error, json
+vendor = sys.argv[1]
+key = os.environ.get("VICTOR_TEST_KEY", "")
+def check(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {"User-Agent": "Victor-AI"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return r.status, ""
+    except urllib.error.HTTPError as e:
+        return e.code, str(e.reason)
+if vendor in ("ollama", "lmstudio", "vllm"):
+    base = "http://127.0.0.1:11434/api/tags" if vendor == "ollama" else "http://127.0.0.1:1234/v1/models"
+    try:
+        code, reason = check(base)
+        print(f"OK Local {vendor} reachable ({code})")
+    except Exception as exc:
+        print(f"ERR Local {vendor} offline ({exc})")
+elif not key:
+    print("ERR No API key entered or set")
+elif vendor in ("gemini", "google", "gemini-live", "gemini-duplex", "gemini-computer-use"):
+    code, reason = check("https://generativelanguage.googleapis.com/v1beta/models", {"x-goog-api-key": key})
+    print(f"OK GEMINI_API_KEY valid" if code == 200 else f"ERR Gemini returned HTTP {code} ({reason})")
+elif vendor == "openrouter":
+    code, reason = check("https://openrouter.ai/api/v1/auth/key", {"Authorization": f"Bearer {key}"})
+    print(f"OK OPENROUTER_API_KEY valid" if code == 200 else f"ERR OpenRouter returned HTTP {code} ({reason})")
+elif vendor in ("openai", "openai-responses", "openai-realtime", "realtime"):
+    code, reason = check("https://api.openai.com/v1/models", {"Authorization": f"Bearer {key}"})
+    print(f"OK OPENAI_API_KEY valid" if code == 200 else f"ERR OpenAI returned HTTP {code} ({reason})")
+elif vendor in ("anthropic", "claude"):
+    code, reason = check("https://api.anthropic.com/v1/models", {"x-api-key": key, "anthropic-version": "2023-06-01"})
+    print(f"OK ANTHROPIC_API_KEY valid" if code == 200 else f"ERR Anthropic returned HTTP {code} ({reason})")
+else:
+    print(f"OK Check saved settings for {vendor or 'provider'}")
+"#;
+        let out = std::process::Command::new(py)
+            .args(["-I", "-B", "-c", script, &vendor])
+            .env("VICTOR_TEST_KEY", resolved_key)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(res) => {
+                let text = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                if let Some(msg) = text.strip_prefix("OK ") {
+                    emit_async_note(host_hwnd, &tx, Some(msg.into()), format!("key test: {msg}"));
+                } else if let Some(msg) = text.strip_prefix("ERR ") {
+                    emit_async_note(host_hwnd, &tx, Some(msg.into()), format!("key test failed: {msg}"));
+                } else {
+                    let fallback = if err.is_empty() { text } else { err };
+                    emit_async_note(host_hwnd, &tx, Some("Key check failed".into()), format!("key test error: {fallback}"));
+                }
+            }
+            Err(e) => emit_async_note(
+                host_hwnd,
+                &tx,
+                Some("Key check error".into()),
+                format!("key test failed to launch: {e}"),
+            ),
+        }
+    });
+}
+
+fn spawn_update_check(host_hwnd: isize, tx: Sender<GuiEvent>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    thread::spawn(move || {
+        let py = find_python_for_helper();
+        let script = r#"
+import json, urllib.request, urllib.error
+req = urllib.request.Request(
+    "https://api.github.com/repos/dharmik122333/VICTOR-AI-/releases/latest",
+    headers={"Accept": "application/vnd.github+json", "User-Agent": "Victor-AI-Updater"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=8) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+        print("TAG", data.get("tag_name", ""), data.get("html_url", ""))
+except urllib.error.HTTPError as e:
+    if e.code == 404:
+        print("NONE")
+    else:
+        print("ERR", e.code)
+except Exception as exc:
+    print("ERR", exc)
+"#;
+        let out = std::process::Command::new(py)
+            .args(["-I", "-B", "-c", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(res) => {
+                let raw = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                if let Some(rest) = raw.strip_prefix("TAG ") {
+                    let mut parts = rest.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let url = parts.next().unwrap_or("https://github.com/dharmik122333/VICTOR-AI-/releases");
+                    if is_newer_version(&current, tag) {
+                        let wurl = HSTRING::from(url);
+                        unsafe {
+                            let _ = ShellExecuteW(None, w!("open"), &wurl, None, None, SW_SHOW);
+                        }
+                        emit_async_note(
+                            host_hwnd,
+                            &tx,
+                            Some(format!("Update ready: {tag}")),
+                            format!("newer Victor release {tag} found (current v{current}) -> opened {url}"),
+                        );
+                    } else {
+                        emit_async_note(
+                            host_hwnd,
+                            &tx,
+                            Some(format!("Up to date (v{current})")),
+                            format!("Victor v{current} is up to date (latest tag: {tag})"),
+                        );
+                    }
+                } else if raw == "NONE" {
+                    emit_async_note(
+                        host_hwnd,
+                        &tx,
+                        Some(format!("Up to date (v{current})")),
+                        format!("Victor v{current} is current (no tagged GitHub release newer than main)"),
+                    );
+                } else {
+                    emit_async_note(
+                        host_hwnd,
+                        &tx,
+                        Some("Update check failed".into()),
+                        format!("update check failed: {raw}"),
+                    );
+                }
+            }
+            Err(e) => emit_async_note(
+                host_hwnd,
+                &tx,
+                Some("Update check error".into()),
+                format!("update check failed: {e}"),
+            ),
+        }
+    });
+}
+
+fn spawn_voice_install(host_hwnd: isize, tx: Sender<GuiEvent>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    thread::spawn(move || {
+        let py = find_python_for_helper();
+        let has_onnx = std::process::Command::new(&py)
+            .args(["-I", "-B", "-c", "import onnx_asr, onnxruntime"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_onnx {
+            emit_async_note(
+                host_hwnd,
+                &tx,
+                Some("Use Live Voice button".into()),
+                "Portable zip uses Live Voice (WASAPI + Gemini Live) or openai:gpt-4o-mini-transcribe; source builds with [local-stt] support parakeet:v3.".into(),
+            );
+            return;
+        }
+        let res = std::process::Command::new(&py)
+            .args(["-I", "-B", "-m", "freefall.cli", "speech-model", "install", "parakeet:v3"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match res {
+            Ok(out) if out.status.success() => emit_async_note(
+                host_hwnd,
+                &tx,
+                Some("parakeet:v3 ready".into()),
+                "Installed offline STT model parakeet:v3. Select parakeet:v3 in Speech STT and click Save Settings.".into(),
+            ),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                emit_async_note(
+                    host_hwnd,
+                    &tx,
+                    Some("STT install failed".into()),
+                    format!("parakeet:v3 install error: {err}"),
+                );
+            }
+            Err(e) => emit_async_note(
+                host_hwnd,
+                &tx,
+                Some("STT install error".into()),
+                format!("cannot run speech-model install: {e}"),
+            ),
+        }
+    });
+}
+
+unsafe fn apply_dark_chrome(hwnd: HWND) {
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20), // DWMWA_USE_IMMERSIVE_DARK_MODE
+            std::ptr::from_ref(&dark).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let round: i32 = 2; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33), // DWMWA_WINDOW_CORNER_PREFERENCE
+            std::ptr::from_ref(&round).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+unsafe fn load_or_create_victor_icon(hinst: windows::Win32::Foundation::HINSTANCE) -> (HICON, bool) {
+    unsafe {
+        if let Ok(icon) = LoadIconW(Some(hinst), PCWSTR(std::ptr::without_provenance::<u16>(1)))
+            && !icon.is_invalid()
+        {
+            return (icon, false);
+        }
+        // Programmatic 16x16 dark + #ff5722 "V/" icon fallback (for dev runs without victor.res).
+        const W: usize = 16;
+        const H: usize = 16;
+        let mut xor = [0u8; W * H * 4]; // BGRA
+        let mut and = [0u8; (W / 8) * H];
+        for y in 0..H {
+            for x in 0..W {
+                let border = x == 0 || y == 0 || x == W - 1 || y == H - 1;
+                let v_arm = ((3..=11).contains(&y)
+                    && ((x as isize - (3 + (y as isize - 3) / 3)).abs() <= 1
+                        || (x as isize - (10 - (y as isize - 3) / 3)).abs() <= 1))
+                    && !(y < 5 && x == 6);
+                let slash = (3..=12).contains(&y) && ((x as isize) - (13 - (y as isize - 3) / 4)) == 0 && x >= 10;
+                let (b, g, r, a) = if border || slash {
+                    (34u8, 87u8, 255u8, 255u8)
+                } else if v_arm {
+                    (230u8, 237u8, 239u8, 255u8)
+                } else {
+                    (16u8, 13u8, 12u8, 255u8)
+                };
+                let idx = (y * W + x) * 4;
+                xor[idx] = b;
+                xor[idx + 1] = g;
+                xor[idx + 2] = r;
+                xor[idx + 3] = a;
+            }
+        }
+        and.fill(0);
+        if let Ok(icon) = CreateIcon(Some(hinst), W as i32, H as i32, 1, 32, and.as_ptr(), xor.as_ptr())
+            && !icon.is_invalid()
+        {
+            return (icon, true);
+        }
+        (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false)
+    }
+}
+
+unsafe fn draw_victor_button(st: &AppUiState, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+        let id = dis.CtlID as isize;
+        let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+        let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+        let (fill_clr, border_clr, text_clr) = match id {
+            IDC_SEND_BTN | IDC_SET_SAVE_BTN | IDC_SET_GETKEY_BTN => (
+                if pressed { CLR_ACCENT_ORANGE_PRESS } else { CLR_ACCENT_ORANGE },
+                CLR_ACCENT_ORANGE,
+                CLR_TEXT_MAIN,
+            ),
+            IDC_LIVE_BTN if st.live_on => (CLR_ACCENT_GREEN, CLR_ACCENT_GREEN, CLR_TEXT_MAIN),
+            IDC_LIVE_BTN => (
+                if pressed { CLR_BG_BTN_PRESS } else { CLR_BG_BTN },
+                CLR_ACCENT_ORANGE,
+                CLR_TEXT_MAIN,
+            ),
+            IDC_CONFIRM_APPROVE => (
+                if disabled { CLR_BG_BTN } else { CLR_ACCENT_GREEN },
+                if disabled { CLR_BORDER } else { CLR_ACCENT_GREEN },
+                if disabled { CLR_TEXT_MUTED } else { CLR_TEXT_MAIN },
+            ),
+            IDC_STOP_BTN | IDC_CONFIRM_DENY => (
+                if pressed { 0x0022_1C78 } else { CLR_ACCENT_RED },
+                CLR_ACCENT_RED,
+                CLR_TEXT_MAIN,
+            ),
+            _ => (
+                if pressed { CLR_BG_BTN_PRESS } else { CLR_BG_BTN },
+                CLR_BORDER,
+                if disabled { CLR_TEXT_MUTED } else { CLR_TEXT_MAIN },
+            ),
+        };
+        let fill = CreateSolidBrush(COLORREF(fill_clr));
+        let border = CreateSolidBrush(COLORREF(border_clr));
+        let rc: RECT = dis.rcItem;
+        let _ = FillRect(dis.hDC, &rc, fill);
+        let _ = FrameRect(dis.hDC, &rc, border);
+        let _ = DeleteObject(fill.into());
+        let _ = DeleteObject(border.into());
+
+        let title = get_window_text_string(dis.hwndItem);
+        let mut wide: Vec<u16> = title.encode_utf16().collect();
+        SetBkMode(dis.hDC, TRANSPARENT);
+        SetTextColor(dis.hDC, COLORREF(text_clr));
+        let prev = SelectObject(dis.hDC, st.font_bold.into());
+        let mut trc = rc;
+        if pressed {
+            trc.top += 1;
+            trc.bottom += 1;
+        }
+        let _ = DrawTextW(
+            dis.hDC,
+            &mut wide,
+            &mut trc,
+            DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0),
+        );
+        SelectObject(dis.hDC, prev);
+        LRESULT(1)
+    }
+}
+
 unsafe fn dark_ctl_colors(st: &AppUiState, hdc: windows::Win32::Graphics::Gdi::HDC, is_edit: bool) -> LRESULT {
     unsafe {
-        SetTextColor(hdc, COLORREF(0x00F2_F4F8));
-        SetBkColor(hdc, COLORREF(if is_edit { 0x002E_2925 } else { 0x0022_1E1B }));
+        SetTextColor(hdc, COLORREF(CLR_TEXT_MAIN));
+        SetBkColor(hdc, COLORREF(if is_edit { CLR_BG_INPUT } else { CLR_BG_DARK }));
         SetBkMode(hdc, TRANSPARENT);
         LRESULT((if is_edit { st.input_brush.0 } else { st.bg_brush.0 }) as isize)
     }
@@ -1246,6 +1661,17 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             st.sync_tray_tip();
             st.push_log(&msg);
         }
+        GuiEvent::AsyncNote { key_status, log } => {
+            if let Some(ks) = key_status {
+                unsafe {
+                    if let Ok(lbl) = GetDlgItem(Some(st.hwnd_settings), IDC_SET_KEYSTATUS as i32) {
+                        let s = HSTRING::from(ks.as_str());
+                        let _ = SetWindowTextW(lbl, &s);
+                    }
+                }
+            }
+            st.push_log(&log);
+        }
     }
 }
 
@@ -1257,9 +1683,13 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         let st = &mut *ptr;
         match msg {
-            WM_CTLCOLORDLG => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false),
-            WM_CTLCOLORSTATIC => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false),
-            WM_CTLCOLOREDIT => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), true),
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), true)
+            }
+            WM_DRAWITEM => draw_victor_button(st, lparam),
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 LRESULT(0)
@@ -1359,8 +1789,10 @@ unsafe extern "system" fn confirm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         let st = &mut *ptr;
         match msg {
-            WM_CTLCOLORDLG => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false),
-            WM_CTLCOLORSTATIC => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false),
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false)
+            }
+            WM_DRAWITEM => draw_victor_button(st, lparam),
             WM_TIMER if wparam.0 == CONFIRM_TICK_TIMER => {
                 if let Some(p) = &st.active_confirm {
                     if p.expired() {
@@ -1402,9 +1834,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         let st = &mut *ptr;
         match msg {
-            WM_CTLCOLORDLG => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false),
-            WM_CTLCOLORSTATIC => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false),
-            WM_CTLCOLOREDIT => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), true),
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), true)
+            }
+            WM_DRAWITEM => draw_victor_button(st, lparam),
             WM_CLOSE => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 LRESULT(0)
@@ -1465,6 +1901,20 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         st.push_log("settings saved (bundled brain restarts automatically; external brain needs restart)");
                     }
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                } else if id == IDC_SET_TESTKEY_BTN {
+                    let typed_prov = GetDlgItem(Some(hwnd), IDC_SET_PROVIDER as i32)
+                        .ok()
+                        .map(|h| get_window_text_string(h).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| st.settings.provider.clone());
+                    let typed_key = GetDlgItem(Some(hwnd), IDC_SET_APIKEY as i32)
+                        .ok()
+                        .map(|h| get_window_text_string(h).trim().to_string())
+                        .unwrap_or_default();
+                    if let Ok(lbl) = GetDlgItem(Some(hwnd), IDC_SET_KEYSTATUS as i32) {
+                        let _ = SetWindowTextW(lbl, w!("Testing key..."));
+                    }
+                    spawn_key_test(st.hwnd_host.0 as isize, st.ev_tx.clone(), typed_prov, typed_key);
                 } else if id == IDC_SET_GETKEY_BTN {
                     let _ = ShellExecuteW(None, w!("open"), w!("https://aistudio.google.com/apikey"), None, None, SW_SHOW);
                 } else if id == IDC_SET_SHORTCUT_BTN {
@@ -1472,6 +1922,16 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         Ok(()) => st.push_log("pinned Victor AI shortcut to Desktop and Start Menu"),
                         Err(e) => st.push_log(&format!("shortcut error: {e}")),
                     }
+                } else if id == IDC_SET_UPDATE_BTN {
+                    if let Ok(lbl) = GetDlgItem(Some(hwnd), IDC_SET_KEYSTATUS as i32) {
+                        let _ = SetWindowTextW(lbl, w!("Checking updates..."));
+                    }
+                    spawn_update_check(st.hwnd_host.0 as isize, st.ev_tx.clone());
+                } else if id == IDC_SET_VOICE_BTN {
+                    if let Ok(lbl) = GetDlgItem(Some(hwnd), IDC_SET_KEYSTATUS as i32) {
+                        let _ = SetWindowTextW(lbl, w!("Checking STT..."));
+                    }
+                    spawn_voice_install(st.hwnd_host.0 as isize, st.ev_tx.clone());
                 } else if id == IDC_HIST_REPLAY_BTN
                     && let Ok(lb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_HIST_LIST as i32)
                 {
@@ -1517,7 +1977,13 @@ fn connect_gui_client(
     let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
     cfg.mode = mode;
     cfg.drive_consent = settings.drive_consent;
-    cfg.confirmations = if settings.confirmations { Some(true) } else { None };
+    cfg.confirmations = if settings.confirmations {
+        Some(true)
+    } else if ensured.started.is_some() {
+        Some(false)
+    } else {
+        None
+    };
     cfg.drawings_visible = settings.drawings_visible;
     cfg.live_capable = true;
     cfg.speak_live = settings.speak_live;
@@ -1614,12 +2080,14 @@ fn run_session_worker(
                     drive_consent,
                     drawings_visible,
                     speak_live,
+                    confirmations,
                 } => {
                     settings.mode = mode.as_str().into();
                     settings.private_app = private_app;
                     settings.drive_consent = drive_consent;
                     settings.drawings_visible = drawings_visible;
                     settings.speak_live = speak_live;
+                    settings.confirmations = confirmations;
                     need_reconnect = true;
                 }
                 GuiCommand::Submit { text, mode, private_app } => {
