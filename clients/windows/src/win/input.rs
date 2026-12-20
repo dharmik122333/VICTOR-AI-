@@ -196,7 +196,7 @@ fn send(records: &[Record]) -> usize {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
-/// Drive SendInput sender that inserts a brief 15 ms settle pause between
+/// Drive SendInput sender that inserts a brief 18 ms settle pause between
 /// distinct mouse steps (`MOVE` -> `DOWN` -> `UP`), because WinUI 3 (WhatsApp)
 /// and WebView2/UWP apps (Instagram) often ignore 0 ms Move+Down+Up bursts.
 fn send_paced(records: &[Record]) -> usize {
@@ -208,7 +208,7 @@ fn send_paced(records: &[Record]) -> usize {
     for rec in records {
         let cur_mouse = matches!(rec, Record::Mouse { .. });
         if prev_mouse && cur_mouse {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(18));
         }
         let n = send(std::slice::from_ref(rec));
         accepted += n;

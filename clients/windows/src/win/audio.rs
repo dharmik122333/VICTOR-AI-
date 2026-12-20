@@ -17,29 +17,43 @@ use windows::Win32::System::Com::{
 };
 use windows::core::GUID;
 
-use crate::audio::{CHUNK_BYTES, MicResampler, PlaybackBuffer, SampleFormat};
+use crate::audio::{CHUNK_BYTES, MicResampler, PlaybackBuffer};
 
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 
-unsafe fn detect_format(pwfx: *const WAVEFORMATEX) -> Result<(SampleFormat, u32, u16), String> {
+#[derive(Clone, Copy)]
+enum RawFormat {
+    F32,
+    I16,
+    I24,
+    I32,
+}
+
+unsafe fn detect_format(pwfx: *const WAVEFORMATEX) -> Result<(RawFormat, u32, u16), String> {
     unsafe {
         let fmt = &*pwfx;
         let sample_rate = fmt.nSamplesPerSec;
         let channels = fmt.nChannels;
         let bits = fmt.wBitsPerSample;
         let sf = match fmt.wFormatTag as u32 {
-            WAVE_FORMAT_PCM if bits == 16 => SampleFormat::I16,
-            tag if tag == WAVE_FORMAT_IEEE_FLOAT_TAG as u32 && bits == 32 => SampleFormat::F32,
+            WAVE_FORMAT_PCM if bits == 16 => RawFormat::I16,
+            WAVE_FORMAT_PCM if bits == 24 => RawFormat::I24,
+            WAVE_FORMAT_PCM if bits == 32 => RawFormat::I32,
+            tag if tag == WAVE_FORMAT_IEEE_FLOAT_TAG as u32 && bits == 32 => RawFormat::F32,
             tag if tag == WAVE_FORMAT_EXTENSIBLE_TAG as u32 => {
                 let ext = &*(pwfx as *const WAVEFORMATEXTENSIBLE);
                 let sub = ext.SubFormat;
                 if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
-                    SampleFormat::F32
+                    RawFormat::F32
                 } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
-                    SampleFormat::I16
+                    RawFormat::I16
+                } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 24 {
+                    RawFormat::I24
+                } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
+                    RawFormat::I32
                 } else {
                     return Err(format!("unsupported WASAPI extensible format: {bits} bits"));
                 }
@@ -193,7 +207,7 @@ fn run_capture_thread(
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let init = (|| -> Result<(IAudioClient, IAudioCaptureClient, SampleFormat, u32, u16), String> {
+        let init = (|| -> Result<(IAudioClient, IAudioCaptureClient, RawFormat, u32, u16), String> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("MMDevEnum: {e}"))?;
             let device = enumerator
@@ -233,6 +247,7 @@ fn run_capture_thread(
             }
         };
 
+        let mut f32_scratch: Vec<f32> = Vec::new();
         while running.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(10));
             loop {
@@ -252,20 +267,38 @@ fn run_capture_thread(
                     break;
                 }
                 let n = frames_avail as usize;
+                let total = n * ch as usize;
                 let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
                 if let Ok(mut r) = resampler.lock() {
                     if silent {
-                        let zeros = vec![0.0f32; n * ch as usize];
-                        r.push_f32(&zeros);
+                        f32_scratch.resize(total, 0.0);
+                        f32_scratch[..total].fill(0.0);
+                        r.push_f32(&f32_scratch[..total]);
                     } else {
                         match sf {
-                            SampleFormat::F32 => {
-                                let slice = std::slice::from_raw_parts(data_ptr as *const f32, n * ch as usize);
+                            RawFormat::F32 => {
+                                let slice = std::slice::from_raw_parts(data_ptr as *const f32, total);
                                 r.push_f32(slice);
                             }
-                            SampleFormat::I16 => {
-                                let slice = std::slice::from_raw_parts(data_ptr as *const i16, n * ch as usize);
+                            RawFormat::I16 => {
+                                let slice = std::slice::from_raw_parts(data_ptr as *const i16, total);
                                 r.push_i16(slice);
+                            }
+                            RawFormat::I24 => {
+                                let raw = std::slice::from_raw_parts(data_ptr, total * 3);
+                                f32_scratch.clear();
+                                f32_scratch.reserve(total);
+                                for chunk in raw.chunks_exact(3) {
+                                    let v = ((chunk[0] as i32) << 8 | (chunk[1] as i32) << 16 | (chunk[2] as i32) << 24) >> 8;
+                                    f32_scratch.push((v as f32) / 8_388_608.0);
+                                }
+                                r.push_f32(&f32_scratch);
+                            }
+                            RawFormat::I32 => {
+                                let slice = std::slice::from_raw_parts(data_ptr as *const i32, total);
+                                f32_scratch.clear();
+                                f32_scratch.extend(slice.iter().map(|&v| (v as f32) / 2_147_483_648.0));
+                                r.push_f32(&f32_scratch);
                             }
                         }
                     }
@@ -286,7 +319,7 @@ fn run_capture_thread(
 fn run_render_thread(running: Arc<AtomicBool>, playback: Arc<Mutex<PlaybackBuffer>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let init = (|| -> Result<(IAudioClient, IAudioRenderClient, u32, SampleFormat, u32, u16), String> {
+        let init = (|| -> Result<(IAudioClient, IAudioRenderClient, u32, RawFormat, u32, u16), String> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("MMDevEnum: {e}"))?;
             let device = enumerator
@@ -313,6 +346,7 @@ fn run_render_thread(running: Arc<AtomicBool>, playback: Arc<Mutex<PlaybackBuffe
             return;
         };
 
+        let mut render_f32: Vec<f32> = Vec::new();
         while running.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(10));
             let Ok(pad) = client.GetCurrentPadding() else {
@@ -328,13 +362,34 @@ fn run_render_thread(running: Arc<AtomicBool>, playback: Arc<Mutex<PlaybackBuffe
             let total_samples = free as usize * ch as usize;
             let played = if let Ok(mut pb) = playback.lock() {
                 match sf {
-                    SampleFormat::F32 => {
+                    RawFormat::F32 => {
                         let slice = std::slice::from_raw_parts_mut(data_ptr as *mut f32, total_samples);
                         pb.fill_render_f32(slice, rate, ch)
                     }
-                    SampleFormat::I16 => {
+                    RawFormat::I16 => {
                         let slice = std::slice::from_raw_parts_mut(data_ptr as *mut i16, total_samples);
                         pb.fill_render_i16(slice, rate, ch)
+                    }
+                    RawFormat::I24 => {
+                        render_f32.resize(total_samples, 0.0);
+                        let p = pb.fill_render_f32(&mut render_f32, rate, ch);
+                        let dst = std::slice::from_raw_parts_mut(data_ptr, total_samples * 3);
+                        for (s, out) in render_f32.iter().zip(dst.chunks_exact_mut(3)) {
+                            let v = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                            out[0] = (v & 0xFF) as u8;
+                            out[1] = ((v >> 8) & 0xFF) as u8;
+                            out[2] = ((v >> 16) & 0xFF) as u8;
+                        }
+                        p
+                    }
+                    RawFormat::I32 => {
+                        render_f32.resize(total_samples, 0.0);
+                        let p = pb.fill_render_f32(&mut render_f32, rate, ch);
+                        let dst = std::slice::from_raw_parts_mut(data_ptr as *mut i32, total_samples);
+                        for (s, out) in render_f32.iter().zip(dst.iter_mut()) {
+                            *out = (s.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                        }
+                        p
                     }
                 }
             } else {

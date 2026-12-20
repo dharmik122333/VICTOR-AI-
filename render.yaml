@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: victor-ai-windows
+    runtime: static
+    staticPublishPath: website
+    headers:
+      - path: /downloads/*
+        name: Content-Disposition
+        value: attachment; filename="Victor-AI-Windows-x64.zip"

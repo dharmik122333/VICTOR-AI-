@@ -27,7 +27,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+    EnableWindow, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -35,23 +35,25 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
     CB_RESETCONTENT, CB_SETCURSEL, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HWND_TOPMOST, IDI_APPLICATION, KillTimer,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    SW_SHOWNA, SWP_NOACTIVATE, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetCursorPos, GetDlgItem, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA,
+    HWND_TOPMOST, IDI_APPLICATION, IsDialogMessageW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::brain;
 use crate::gui::{
-    ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, append_history_to,
-    brain_config_path, gui_history_path, gui_settings_path, home_dir, load_history_from, load_settings_from,
-    save_settings_to, write_brain_toml_fields,
+    ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, api_key_env_for_provider,
+    append_history_to, brain_config_path, gui_history_path, gui_settings_path, home_dir, load_history_from,
+    load_settings_from, save_settings_to, write_brain_toml_fields,
 };
 use crate::win;
 use crate::win::audio::WinAudio;
@@ -95,6 +97,8 @@ const IDC_SET_SAVE_BTN: isize = 1207;
 const IDC_HIST_LIST: isize = 1208;
 const IDC_HIST_REPLAY_BTN: isize = 1209;
 const IDC_SET_CONFIRM_CHK: isize = 1214;
+const IDC_SET_LIVE_PROVIDER: isize = 1215;
+const IDC_SET_APIKEY: isize = 1216;
 
 // Tray Menu IDs
 const IDM_OPEN: usize = 2001;
@@ -115,6 +119,9 @@ const IDM_QUIT: usize = 2013;
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
 const CBS_DROPDOWNLIST_U32: u32 = 0x0003;
 const LBS_NOTIFY_U32: u32 = 0x0001;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const EM_SCROLLCARET_MSG: u32 = 0x00B7;
+const EM_REPLACESEL_MSG: u32 = 0x00C2;
 
 struct AppUiState {
     settings: GuiSettings,
@@ -129,6 +136,7 @@ struct AppUiState {
     mic_holding: bool,
     live_on: bool,
     draw_paused: bool,
+    hid_for_drive: bool,
     last_request: Option<String>,
     last_reply: String,
     status_text: String,
@@ -160,29 +168,62 @@ impl AppUiState {
         }
     }
 
-    fn push_log(&self, line: &str) {
+    fn sync_live_button(&self) {
         unsafe {
-            if let Ok(lbl) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(self.hwnd_cmd), IDC_STATUS_LBL as i32) {
-                let s = HSTRING::from(self.status_text.as_str());
+            if let Ok(btn) = GetDlgItem(Some(self.hwnd_cmd), IDC_LIVE_BTN as i32) {
+                let label = HSTRING::from(if self.live_on { "Stop Live" } else { "Live" });
+                let _ = SetWindowTextW(btn, &label);
+            }
+        }
+    }
+
+    fn restore_after_drive(&mut self) {
+        if self.hid_for_drive {
+            self.hid_for_drive = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd_cmd, SW_SHOWNA);
+            }
+        }
+    }
+
+    fn set_status_only(&self, status: &str) {
+        unsafe {
+            if let Ok(lbl) = GetDlgItem(Some(self.hwnd_cmd), IDC_STATUS_LBL as i32) {
+                let s = HSTRING::from(status);
                 let _ = SetWindowTextW(lbl, &s);
             }
-            if let Ok(edit) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(self.hwnd_cmd), IDC_LOG_VIEW as i32) {
+        }
+    }
+
+    fn push_log(&self, line: &str) {
+        unsafe {
+            self.set_status_only(self.status_text.as_str());
+            if let Ok(edit) = GetDlgItem(Some(self.hwnd_cmd), IDC_LOG_VIEW as i32) {
                 let len = GetWindowTextLengthW(edit);
-                let mut cur = vec![0u16; (len as usize) + 1];
-                if len > 0 {
+                if len > 14_000 {
+                    let mut cur = vec![0u16; (len as usize) + 1];
                     GetWindowTextW(edit, &mut cur);
+                    let prev = String::from_utf16_lossy(&cur[..len as usize]);
+                    let keep_from = prev.len().saturating_sub(7000);
+                    let tail = prev[keep_from..]
+                        .find('\n')
+                        .map_or(&prev[keep_from..], |i| &prev[keep_from + i + 1..]);
+                    let combined = format!("{tail}\r\n{line}");
+                    let s = HSTRING::from(combined.as_str());
+                    let _ = SetWindowTextW(edit, &s);
+                    SendMessageW(edit, EM_SETSEL_MSG, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+                    SendMessageW(edit, EM_SCROLLCARET_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
+                    return;
                 }
-                let prev = String::from_utf16_lossy(&cur[..len as usize]);
-                let mut combined = if prev.is_empty() {
+                let chunk = if len == 0 {
                     line.to_string()
                 } else {
-                    format!("{prev}\r\n{line}")
+                    format!("\r\n{line}")
                 };
-                if combined.len() > 8000 {
-                    combined = combined[combined.len() - 6000..].to_string();
-                }
-                let s = HSTRING::from(combined.as_str());
-                let _ = SetWindowTextW(edit, &s);
+                let s = HSTRING::from(chunk.as_str());
+                SendMessageW(edit, EM_SETSEL_MSG, Some(WPARAM(len as usize)), Some(LPARAM(len as isize)));
+                SendMessageW(edit, EM_REPLACESEL_MSG, Some(WPARAM(0)), Some(LPARAM(s.as_ptr() as isize)));
+                SendMessageW(edit, EM_SCROLLCARET_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
             }
         }
     }
@@ -201,7 +242,8 @@ impl AppUiState {
                 if !winfo.visible {
                     continue;
                 }
-                if let Some(p) = probe::image_path(winfo.pid)
+                let pid = probe::owner_of(probe::hwnd(winfo.hwnd)).0;
+                if let Some(p) = probe::image_path(pid)
                     && let Some(stem) = std::path::Path::new(&p).file_stem().and_then(|s| s.to_str())
                 {
                     let lower = stem.to_ascii_lowercase();
@@ -360,15 +402,15 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
 
         let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
         let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-        let cw = 580;
-        let ch = 310;
+        let cw = 520;
+        let ch = 280;
         let hwnd_cmd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             w!("FreefallCmdBox"),
             w!("Victor"),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            (sw - cw) / 2,
-            sh - ch - 72,
+            (sw - cw - 16).max(0),
+            (sh - ch - 56).max(0),
             cw,
             ch,
             None,
@@ -400,9 +442,9 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             w!("Victor Setup & History"),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
             (sw - 540) / 2,
-            ((sh - 505) / 2 - 120).max(24),
+            ((sh - 568) / 2 - 40).max(24),
             540,
-            505,
+            568,
             None,
             None,
             Some(hinst.into()),
@@ -463,6 +505,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             mic_holding: false,
             live_on: false,
             draw_paused: false,
+            hid_for_drive: false,
             last_request: None,
             last_reply: String::new(),
             status_text: "Connecting...".into(),
@@ -516,6 +559,20 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN
+                && msg.wParam.0 == usize::from(VK_RETURN.0)
+                && let Ok(edit) = GetDlgItem(Some(hwnd_cmd), IDC_PROMPT_EDIT as i32)
+                && msg.hwnd == edit
+            {
+                let _ = PostMessageW(Some(hwnd_cmd), WM_COMMAND, WPARAM(IDC_SEND_BTN as usize), LPARAM(0));
+                continue;
+            }
+            let active = GetForegroundWindow();
+            if (active == hwnd_cmd && IsDialogMessageW(hwnd_cmd, &msg).as_bool())
+                || (active == hwnd_settings && IsDialogMessageW(hwnd_settings, &msg).as_bool())
+            {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -598,9 +655,9 @@ unsafe fn build_cmd_controls(
     settings: &GuiSettings,
 ) {
     unsafe {
-        child(hwnd, hinst, w!("STATIC"), "Victor — Idle", 0, 14, 12, 340, 22, IDC_STATUS_LBL, bold);
-        child(hwnd, hinst, w!("BUTTON"), "Settings", WS_TABSTOP.0, 396, 8, 82, 26, IDC_SETTINGS_BTN, font);
-        child(hwnd, hinst, w!("BUTTON"), "History", WS_TABSTOP.0, 484, 8, 76, 26, IDC_HISTORY_BTN, font);
+        child(hwnd, hinst, w!("STATIC"), "Victor — Idle", 0, 12, 12, 324, 22, IDC_STATUS_LBL, bold);
+        child(hwnd, hinst, w!("BUTTON"), "Settings", WS_TABSTOP.0, 342, 8, 80, 26, IDC_SETTINGS_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "History", WS_TABSTOP.0, 428, 8, 76, 26, IDC_HISTORY_BTN, font);
 
         let mode_cb = child(
             hwnd,
@@ -608,9 +665,9 @@ unsafe fn build_cmd_controls(
             w!("COMBOBOX"),
             "",
             CBS_DROPDOWNLIST_U32 | WS_TABSTOP.0,
-            14,
+            12,
             40,
-            128,
+            114,
             140,
             IDC_MODE_COMBO,
             font,
@@ -628,15 +685,15 @@ unsafe fn build_cmd_controls(
             w!("COMBOBOX"),
             "",
             CBS_DROPDOWNLIST_U32 | WS_TABSTOP.0,
-            150,
+            132,
             40,
-            195,
+            174,
             180,
             IDC_TARGET_COMBO,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Clear Ink", WS_TABSTOP.0, 354, 40, 100, 26, IDC_CLEAR_BTN, font);
-        child(hwnd, hinst, w!("BUTTON"), "Stop (Esc)", WS_TABSTOP.0, 462, 40, 98, 26, IDC_STOP_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Clear Ink", WS_TABSTOP.0, 312, 40, 92, 26, IDC_CLEAR_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Stop (Esc)", WS_TABSTOP.0, 410, 40, 94, 26, IDC_STOP_BTN, font);
 
         child(
             hwnd,
@@ -644,16 +701,16 @@ unsafe fn build_cmd_controls(
             w!("EDIT"),
             "",
             WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
-            14,
+            12,
             76,
-            340,
+            280,
             28,
             IDC_PROMPT_EDIT,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Send", WS_TABSTOP.0 | 0x0001 /* BS_DEFPUSHBUTTON */, 362, 76, 62, 28, IDC_SEND_BTN, bold);
-        child(hwnd, hinst, w!("BUTTON"), "PTT Mic", WS_TABSTOP.0, 430, 76, 68, 28, IDC_MIC_BTN, font);
-        child(hwnd, hinst, w!("BUTTON"), "Live", WS_TABSTOP.0, 504, 76, 56, 28, IDC_LIVE_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Send", WS_TABSTOP.0 | 0x0001 /* BS_DEFPUSHBUTTON */, 298, 76, 56, 28, IDC_SEND_BTN, bold);
+        child(hwnd, hinst, w!("BUTTON"), "PTT Mic", WS_TABSTOP.0, 360, 76, 66, 28, IDC_MIC_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Live", WS_TABSTOP.0, 432, 76, 72, 28, IDC_LIVE_BTN, font);
 
         child(
             hwnd,
@@ -661,10 +718,10 @@ unsafe fn build_cmd_controls(
             w!("EDIT"),
             "Ready. Ctrl+Shift+Space toggles this bar. Esc x2 stops everything.",
             WS_BORDER.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32,
-            14,
+            12,
             114,
-            546,
-            144,
+            492,
+            118,
             IDC_LOG_VIEW,
             font,
         );
@@ -709,7 +766,35 @@ unsafe fn build_settings_controls(
             IDC_SET_PROVIDER,
             font,
         );
-        child(hwnd, hinst, w!("STATIC"), "Safety Decider:", 0, 16, 76, 140, 22, 1211, font);
+        child(hwnd, hinst, w!("STATIC"), "Live Provider:", 0, 16, 74, 140, 22, 1217, font);
+        child(
+            hwnd,
+            hinst,
+            w!("EDIT"),
+            &s.live_provider,
+            WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            160,
+            72,
+            348,
+            24,
+            IDC_SET_LIVE_PROVIDER,
+            font,
+        );
+        child(hwnd, hinst, w!("STATIC"), "API Key (optional):", 0, 16, 104, 140, 22, 1218, font);
+        child(
+            hwnd,
+            hinst,
+            w!("EDIT"),
+            "",
+            WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | 0x0020 /* ES_PASSWORD */,
+            160,
+            102,
+            348,
+            24,
+            IDC_SET_APIKEY,
+            font,
+        );
+        child(hwnd, hinst, w!("STATIC"), "Safety Decider:", 0, 16, 134, 140, 22, 1211, font);
         child(
             hwnd,
             hinst,
@@ -717,13 +802,13 @@ unsafe fn build_settings_controls(
             &s.decider,
             WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             160,
-            74,
+            132,
             348,
             24,
             IDC_SET_DECIDER,
             font,
         );
-        child(hwnd, hinst, w!("STATIC"), "Speech STT:", 0, 16, 108, 140, 22, 1212, font);
+        child(hwnd, hinst, w!("STATIC"), "Speech STT:", 0, 16, 164, 140, 22, 1212, font);
         child(
             hwnd,
             hinst,
@@ -731,7 +816,7 @@ unsafe fn build_settings_controls(
             &s.stt,
             WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             160,
-            106,
+            162,
             348,
             24,
             IDC_SET_STT,
@@ -745,7 +830,7 @@ unsafe fn build_settings_controls(
             "Allow Drive mode (real mouse && keyboard control)",
             BS_AUTOCHECKBOX_U32 | WS_TABSTOP.0,
             16,
-            142,
+            198,
             460,
             22,
             IDC_SET_DRIVE_CHK,
@@ -764,7 +849,7 @@ unsafe fn build_settings_controls(
             "Let model see Guide drawings in full-screen frames",
             BS_AUTOCHECKBOX_U32 | WS_TABSTOP.0,
             16,
-            168,
+            224,
             460,
             22,
             IDC_SET_DRAWVIS_CHK,
@@ -783,7 +868,7 @@ unsafe fn build_settings_controls(
             "Speak Live replies via WASAPI speakers",
             BS_AUTOCHECKBOX_U32 | WS_TABSTOP.0,
             16,
-            194,
+            250,
             460,
             22,
             IDC_SET_SPEAK_CHK,
@@ -802,7 +887,7 @@ unsafe fn build_settings_controls(
             "Ask before risky actions (Approve popup)",
             BS_AUTOCHECKBOX_U32 | WS_TABSTOP.0,
             16,
-            220,
+            276,
             460,
             22,
             IDC_SET_CONFIRM_CHK,
@@ -814,9 +899,9 @@ unsafe fn build_settings_controls(
             Some(WPARAM(usize::from(s.confirmations))),
             Some(LPARAM(0)),
         );
-        child(hwnd, hinst, w!("BUTTON"), "Save Settings", WS_TABSTOP.0, 16, 252, 130, 28, IDC_SET_SAVE_BTN, bold);
+        child(hwnd, hinst, w!("BUTTON"), "Save Settings", WS_TABSTOP.0, 16, 308, 130, 28, IDC_SET_SAVE_BTN, bold);
 
-        child(hwnd, hinst, w!("STATIC"), "Recent History", 0, 16, 292, 200, 20, 1213, bold);
+        child(hwnd, hinst, w!("STATIC"), "Recent History", 0, 16, 348, 200, 20, 1213, bold);
         child(
             hwnd,
             hinst,
@@ -824,14 +909,23 @@ unsafe fn build_settings_controls(
             "",
             WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY_U32 | WS_TABSTOP.0,
             16,
-            316,
+            372,
             492,
-            92,
+            96,
             IDC_HIST_LIST,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Replay Selected", WS_TABSTOP.0, 16, 414, 140, 28, IDC_HIST_REPLAY_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Replay Selected", WS_TABSTOP.0, 16, 476, 140, 28, IDC_HIST_REPLAY_BTN, font);
     }
+}
+
+fn persist_user_env(name: &str, value: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("setx")
+        .args([name, value])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 unsafe fn get_window_text_string(hwnd: HWND) -> String {
@@ -885,7 +979,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         let st = &mut *ptr;
         match msg {
             WM_HOTKEY if wparam.0 as i32 == HOTKEY_TOGGLE_ID => {
-                st.show_command_box();
+                if IsWindowVisible(st.hwnd_cmd).as_bool() && GetForegroundWindow() == st.hwnd_cmd {
+                    let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                } else {
+                    st.show_command_box();
+                }
                 LRESULT(0)
             }
             WM_APP_TRAY => {
@@ -1022,6 +1120,9 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             };
             st.sync_tray_tip();
             st.push_log(&format!("state: {}", st.status_text));
+            if matches!(l.label.as_str(), "Listening" | "Paused") {
+                st.restore_after_drive();
+            }
         }
         GuiEvent::Say(txt) => {
             st.last_reply = txt.clone();
@@ -1037,19 +1138,20 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
         }
         GuiEvent::Task(t) => {
             st.push_log(&format!("task {}: {}", t.state, t.title));
-            if matches!(t.state.as_str(), "done" | "stopped" | "failed")
-                && let Some(req) = st.last_request.take()
-            {
-                let item = HistoryItem {
-                    timestamp: format!("{:?}", Instant::now()),
-                    request: req,
-                    mode: st.settings.mode.clone(),
-                    target: st.settings.private_app.clone(),
-                    status: t.state,
-                    reply: std::mem::take(&mut st.last_reply),
-                };
-                if let Ok(updated) = append_history_to(&st.history_path, item) {
-                    st.history = updated;
+            if matches!(t.state.as_str(), "done" | "stopped" | "failed") {
+                st.restore_after_drive();
+                if let Some(req) = st.last_request.take() {
+                    let item = HistoryItem {
+                        timestamp: format!("{:?}", Instant::now()),
+                        request: req,
+                        mode: st.settings.mode.clone(),
+                        target: st.settings.private_app.clone(),
+                        status: t.state,
+                        reply: std::mem::take(&mut st.last_reply),
+                    };
+                    if let Ok(updated) = append_history_to(&st.history_path, item) {
+                        st.history = updated;
+                    }
                 }
             }
         }
@@ -1060,6 +1162,10 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
         }
         GuiEvent::LiveState(ls) => {
             st.live_on = ls.on;
+            st.sync_live_button();
+            if !ls.on {
+                st.restore_after_drive();
+            }
             st.push_log(&format!(
                 "live: {} ({})",
                 if ls.on { "ON" } else { "OFF" },
@@ -1072,7 +1178,11 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             } else {
                 "Victor"
             };
-            st.push_log(&format!("[live {tag}] {}", tr.text));
+            if tr.is_final == Some(false) {
+                st.set_status_only(&format!("{tag}: {}", tr.text));
+            } else {
+                st.push_log(&format!("[live {tag}] {}", tr.text));
+            }
         }
         GuiEvent::LiveActivity(_) | GuiEvent::FrameHold(_) => {}
         GuiEvent::Status(msg) => {
@@ -1142,6 +1252,9 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = st.cmd_tx.send(GuiCommand::ClearDrawings);
                     }
                     IDC_STOP_BTN => {
+                        st.live_on = false;
+                        st.sync_live_button();
+                        st.restore_after_drive();
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                     }
                     IDC_SETTINGS_BTN | IDC_HISTORY_BTN => st.show_settings(),
@@ -1167,11 +1280,18 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
         st.last_request = Some(text.clone());
         st.last_reply.clear();
         st.push_log(&format!("You: {text}"));
+        let mode = st.settings.parsed_mode();
         let _ = st.cmd_tx.send(GuiCommand::Submit {
             text,
-            mode: st.settings.parsed_mode(),
+            mode,
             private_app: st.settings.private_app.clone(),
         });
+        if mode == Mode::Drive && !st.live_on {
+            // Yield focus and clear the screen while drive input executes so
+            // Victor never eats its own keystrokes or blocks bottom controls.
+            st.hid_for_drive = true;
+            let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+        }
     }
 }
 
@@ -1236,28 +1356,45 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as isize;
                 if id == IDC_SET_SAVE_BTN {
-                    if let Ok(p) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_SET_PROVIDER as i32) {
+                    if let Ok(p) = GetDlgItem(Some(hwnd), IDC_SET_PROVIDER as i32) {
                         st.settings.provider = get_window_text_string(p).trim().to_string();
                     }
-                    if let Ok(d) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_SET_DECIDER as i32) {
+                    if let Ok(lp) = GetDlgItem(Some(hwnd), IDC_SET_LIVE_PROVIDER as i32) {
+                        st.settings.live_provider = get_window_text_string(lp).trim().to_string();
+                    }
+                    if let Ok(d) = GetDlgItem(Some(hwnd), IDC_SET_DECIDER as i32) {
                         st.settings.decider = get_window_text_string(d).trim().to_string();
                     }
-                    if let Ok(s) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_SET_STT as i32) {
+                    if let Ok(s) = GetDlgItem(Some(hwnd), IDC_SET_STT as i32) {
                         st.settings.stt = get_window_text_string(s).trim().to_string();
                     }
-                    if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_SET_DRIVE_CHK as i32) {
+                    let mut saved_env: Option<&'static str> = None;
+                    if let Ok(ak) = GetDlgItem(Some(hwnd), IDC_SET_APIKEY as i32) {
+                        let key_val = get_window_text_string(ak).trim().to_string();
+                        if !key_val.is_empty() {
+                            let env_name = api_key_env_for_provider(&st.settings.provider)
+                                .or_else(|| api_key_env_for_provider(&st.settings.live_provider))
+                                .unwrap_or("GEMINI_API_KEY");
+                            // Single-process update before any newly spawned bundled brain reads env.
+                            std::env::set_var(env_name, &key_val);
+                            persist_user_env(env_name, &key_val);
+                            let _ = SetWindowTextW(ak, w!(""));
+                            saved_env = Some(env_name);
+                        }
+                    }
+                    if let Ok(c) = GetDlgItem(Some(hwnd), IDC_SET_DRIVE_CHK as i32) {
                         st.settings.drive_consent =
                             SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
                     }
-                    if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_SET_DRAWVIS_CHK as i32) {
+                    if let Ok(c) = GetDlgItem(Some(hwnd), IDC_SET_DRAWVIS_CHK as i32) {
                         st.settings.drawings_visible =
                             SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
                     }
-                    if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_SET_SPEAK_CHK as i32) {
+                    if let Ok(c) = GetDlgItem(Some(hwnd), IDC_SET_SPEAK_CHK as i32) {
                         st.settings.speak_live =
                             SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
                     }
-                    if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_SET_CONFIRM_CHK as i32) {
+                    if let Ok(c) = GetDlgItem(Some(hwnd), IDC_SET_CONFIRM_CHK as i32) {
                         st.settings.confirmations =
                             SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
                     }
@@ -1265,7 +1402,11 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let _ = save_settings_to(&st.settings_path, &st.settings);
                     let _ = write_brain_toml_fields(&st.toml_path, &st.settings);
                     st.send_session_config();
-                    st.push_log("settings saved (restart brain if changing provider/decider/stt)");
+                    if let Some(env_name) = saved_env {
+                        st.push_log(&format!("saved {env_name} and settings cleanly"));
+                    } else {
+                        st.push_log("settings saved (bundled brain restarts automatically; external brain needs restart)");
+                    }
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else if id == IDC_HIST_REPLAY_BTN
                     && let Ok(lb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_HIST_LIST as i32)
@@ -1528,7 +1669,7 @@ fn run_session_worker(
                 need_reconnect = true;
                 continue;
             }
-            let pump_ms = if c.live_on() || c.mic_active() { 10 } else { 35 };
+            let pump_ms = if c.live_on() || c.mic_active() { 8 } else { 15 };
             if let Err(e) = c.pump_drain(Duration::from_millis(pump_ms)) {
                 notify(GuiEvent::Status(format!("session closed: {e}")));
                 need_reconnect = true;
@@ -1537,11 +1678,11 @@ fn run_session_worker(
             let cmd_ran = c.results.len() != prev_results;
             prev_results = c.results.len();
             let frame_interval = if c.live_on() {
-                Duration::from_millis(500)
+                Duration::from_millis(400)
             } else {
-                Duration::from_secs(1)
+                Duration::from_millis(450)
             };
-            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(80)) || last_frame.elapsed() >= frame_interval
+            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(140)) || last_frame.elapsed() >= frame_interval
             {
                 let _ = c.capture_once();
                 last_frame = Instant::now();

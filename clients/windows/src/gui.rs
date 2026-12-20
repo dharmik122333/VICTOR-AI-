@@ -70,6 +70,8 @@ pub struct GuiSettings {
     pub confirmations: bool,
     #[serde(default = "default_provider")]
     pub provider: String,
+    #[serde(default = "default_live_provider")]
+    pub live_provider: String,
     #[serde(default = "default_decider")]
     pub decider: String,
     #[serde(default = "default_stt")]
@@ -82,13 +84,31 @@ fn default_true() -> bool {
     true
 }
 fn default_provider() -> String {
-    "openai:gpt-6-luna".into()
+    "gemini:gemini-3.5-flash-lite".into()
+}
+fn default_live_provider() -> String {
+    "gemini-live:gemini-4-live".into()
 }
 fn default_decider() -> String {
     "local".into()
 }
 fn default_stt() -> String {
-    "whisper".into()
+    "off".into()
+}
+
+/// Environment variable expected by Victor Brain for a `<vendor>:<model>` spec.
+pub fn api_key_env_for_provider(spec: &str) -> Option<&'static str> {
+    let vendor = spec.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+    match vendor.as_str() {
+        "gemini" | "google" | "gemini-live" | "gemini-duplex" | "gemini-computer-use" => Some("GEMINI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "openai" | "openai-responses" | "openai-realtime" | "realtime" => Some("OPENAI_API_KEY"),
+        "anthropic" | "claude" => Some("ANTHROPIC_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "vercel" => Some("AI_GATEWAY_API_KEY"),
+        "qwen" | "qwen-omni" | "dashscope" => Some("DASHSCOPE_API_KEY"),
+        _ => None,
+    }
 }
 
 impl Default for GuiSettings {
@@ -101,6 +121,7 @@ impl Default for GuiSettings {
             speak_live: true,
             confirmations: true,
             provider: default_provider(),
+            live_provider: default_live_provider(),
             decider: default_decider(),
             stt: default_stt(),
             onboarded: false,
@@ -177,6 +198,7 @@ pub fn write_brain_toml_fields(path: &Path, settings: &GuiSettings) -> Result<()
         .filter(|ln| {
             let t = ln.trim_start();
             !(t.starts_with("provider =")
+                || t.starts_with("live_provider =")
                 || t.starts_with("decider =")
                 || t.starts_with("stt =")
                 || t.starts_with("drive_allowed =")
@@ -187,6 +209,9 @@ pub fn write_brain_toml_fields(path: &Path, settings: &GuiSettings) -> Result<()
     let esc = |s: &str| serde_json::to_string(s.trim()).unwrap_or_else(|_| "\"\"".into());
     if !settings.provider.trim().is_empty() {
         kept.push(format!("provider = {}", esc(&settings.provider)));
+    }
+    if !settings.live_provider.trim().is_empty() {
+        kept.push(format!("live_provider = {}", esc(&settings.live_provider)));
     }
     if !settings.decider.trim().is_empty() {
         kept.push(format!("decider = {}", esc(&settings.decider)));
@@ -383,10 +408,14 @@ mod tests {
         write_brain_toml_fields(&toml, &s).unwrap();
         let updated = fs::read_to_string(&toml).unwrap();
         assert!(updated.contains("max_turns = 18"));
-        assert!(updated.contains("provider = \"openai:gpt-6-luna\""));
+        assert!(updated.contains("provider = \"gemini:gemini-3.5-flash-lite\""));
+        assert!(updated.contains("live_provider = \"gemini-live:gemini-4-live\""));
         assert!(updated.contains("drive_allowed = false"));
         assert!(updated.contains("confirmations = true"));
         assert!(!updated.contains("\"old\""));
+        assert_eq!(api_key_env_for_provider("gemini:gemini-3.5-flash-lite"), Some("GEMINI_API_KEY"));
+        assert_eq!(api_key_env_for_provider("openrouter:foo"), Some("OPENROUTER_API_KEY"));
+        assert_eq!(api_key_env_for_provider("ollama:qwen2.5vl"), None);
 
         let hpath = tmp.join("history.json");
         let list = append_history_to(

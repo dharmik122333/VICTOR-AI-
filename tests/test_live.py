@@ -62,6 +62,20 @@ def test_match_ax_targets_and_ordinals():
     assert get("send button") is None
 
 
+def test_match_ax_supports_windows_lowercase_roles():
+    win_fixture = [
+        dict(role="text", title="Search", id="lbl-search", x=10, y=10, w=60, h=18),
+        dict(role="field", title="Search", id="win-search-box", x=80, y=10, w=200, h=24),
+        dict(role="button", title="Send", id="win-send-disabled", enabled=False, x=300, y=10, w=60, h=24),
+        dict(role="button", title="Send", id="win-send-btn", x=370, y=10, w=60, h=24),
+        dict(role="link", title="Open link", id="win-link", x=10, y=50, w=90, h=20),
+    ]
+    get = lambda t: (match_ax(t, win_fixture) or ({},))[0].get("id")  # noqa: E731
+    assert get("search field") == "win-search-box"
+    assert get("Send button") == "win-send-btn"
+    assert get("Open link") == "win-link"
+
+
 def test_voiced_and_resample():
     assert voiced(tone(0.04)) and not voiced(silence(0.04))
     out = resample_pcm16(tone(0.1), 24000, 16000)

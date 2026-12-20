@@ -47,7 +47,16 @@
 
 ## Windows Installation (Step-by-Step)
 
-Follow these exact steps from a fresh Windows 10 or Windows 11 PC. Everything builds cleanly from source in ~2–3 minutes.
+### Fastest Way (No Git, Python, or Rust Needed)
+Download the portable Windows x64 zip directly (`~36.5 MB`, bundled with signed Python `3.13.17` + static-CRT `freefall-windows.exe`):
+- Build/package locally anytime with:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\build-victor-dist.ps1
+  ```
+- Or deploy [`website/`](website/index.html) straight to **Vercel** ([vercel.json](vercel.json)) or **Render** ([render.yaml](render.yaml)) so anyone can download **`Victor-AI-Windows-x64.zip`** in one click, unzip, double-click **`Victor AI.cmd`**, and paste their API key inside **Victor Setup**.
+
+### Developer Build From Source
+Follow these exact steps if you want to develop or compile from source on Windows 10 or Windows 11 (~2–3 minutes).
 
 ### Step 1: Install the Required Tools
 

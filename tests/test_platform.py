@@ -31,6 +31,11 @@ def test_pc_prompts_use_ctrl_shortcuts(platform):
         assert pc in p, pc
     # Other parts of the prompt are unchanged.
     assert "Never send, delete, buy, post or submit" in p
+    if platform == "windows":
+        app_p = system_prompt(platform="windows", app_client=True)
+        assert 'open "Name"' in app_p and 'open "https://example.com"' in app_p
+        assert "ctrl+f" in app_p and "win+up" in app_p
+        assert "cmd+v" not in app_p and "copy X Y W H" not in app_p
     guide = system_prompt(platform=platform, guide=True)
     assert "their Mac" not in guide and "computer" in guide
 

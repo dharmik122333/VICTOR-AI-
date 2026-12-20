@@ -39,6 +39,8 @@ fn resolve_alias(target: &str) -> &str {
         "wordpad" => "write.exe",
         "chrome" | "google chrome" => "chrome.exe",
         "edge" | "microsoft edge" => "msedge.exe",
+        "settings" | "windows settings" => "ms-settings:",
+        "store" | "microsoft store" => "ms-windows-store:",
         _ => target.trim(),
     }
 }
