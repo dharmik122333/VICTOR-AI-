@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, ReleaseDC,
+    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GdiFlush, GetDC, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, ReleaseDC,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -46,7 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
     IDI_APPLICATION, IsDialogMessageW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
     LB_SETCURSEL, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW,
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
     UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
@@ -79,7 +80,7 @@ const TRAY_UID: u32 = 1;
 const CONFIRM_TICK_TIMER: usize = 201;
 const ORB_PULSE_TIMER: usize = 202;
 const CAPTION_HIDE_TIMER: usize = 203;
-const ORB_SIZE: i32 = 88;
+const ORB_SIZE: i32 = 96;
 const CAPTION_W: i32 = 420;
 const CAPTION_H: i32 = 34;
 const LOGO_64_BGRA: &[u8] = include_bytes!("../../assets/victor_logo_64.bgra");
@@ -282,7 +283,15 @@ impl AppUiState {
     fn show_orb(&self) {
         render_orb_layered(self);
         unsafe {
-            let _ = ShowWindow(self.hwnd_orb, SW_SHOWNA);
+            let _ = SetWindowPos(
+                self.hwnd_orb,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                ORB_SIZE,
+                ORB_SIZE,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
             let active_speak = self.orb_model_speaking || self.orb_user_speaking || self.mic_holding;
             if active_speak {
                 let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 75, None);
@@ -1720,21 +1729,21 @@ fn render_orb_layered(st: &AppUiState) {
         let wave = ((t.sin() * 0.5 + 0.5) * 0.6 + (mic_lvl * 1.4).clamp(0.0, 1.0) * 0.65).clamp(0.0, 1.0);
 
         let halo_alpha_max: f32 = if active_speak {
-            160.0 + 85.0 * wave
+            195.0 + 60.0 * wave
         } else if st.live_on {
-            70.0 + 55.0 * wave
+            115.0 + 65.0 * wave
         } else {
-            0.0
+            65.0
         };
         let outer_r: f32 = if active_speak {
-            37.0 + 4.5 * wave
+            42.0 + 4.0 * wave
         } else if st.live_on {
-            35.5 + 1.5 * wave
+            40.0 + 2.0 * wave
         } else {
-            34.5
+            39.0
         };
-        let disc_r: f32 = if active_speak { 33.5 + 1.2 * wave } else { 33.0 };
-        let logo_draw: f32 = if active_speak { 58.0 + 6.0 * wave } else { 58.0 };
+        let disc_r: f32 = if active_speak { 36.5 + 1.5 * wave } else { 36.0 };
+        let logo_draw: f32 = if active_speak { 66.0 + 7.0 * wave } else { 64.0 };
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -1806,14 +1815,20 @@ fn render_orb_layered(st: &AppUiState) {
                     out_a = a;
                 }
 
-                // Translucent obsidian circular badge backing
+                // Translucent obsidian circular badge backing with Doom emerald border
                 if dist <= disc_r + 0.8 {
                     let cov = (disc_r + 0.8 - dist).clamp(0.0, 1.0);
-                    let badge_a = cov * 0.88;
-                    let edge_border = if dist >= disc_r - 1.5 {
-                        if st.live_on { (52.0, 211.0, 153.0) } else { (72.0, 84.0, 96.0) }
+                    let badge_a = cov * 0.92;
+                    let edge_border = if dist >= disc_r - 2.0 {
+                        if active_speak {
+                            (74.0, 222.0, 128.0)
+                        } else if st.live_on {
+                            (34.0, 197.0, 94.0)
+                        } else {
+                            (22.0, 163.0, 74.0)
+                        }
                     } else {
-                        (12.0, 13.0, 16.0)
+                        (5.0, 12.0, 8.0)
                     };
                     let inv = 1.0 - badge_a;
                     out_r = edge_border.0 * badge_a + out_r * inv;
@@ -1875,9 +1890,10 @@ fn render_orb_layered(st: &AppUiState) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        let _ = GdiFlush();
         let _ = UpdateLayeredWindow(
             st.hwnd_orb,
-            Some(screen_dc),
+            None,
             Some(&dst_pt),
             Some(&win_sz),
             Some(mem_dc),
