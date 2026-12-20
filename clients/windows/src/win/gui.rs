@@ -133,6 +133,7 @@ const IDM_SPEAK_LIVE: usize = 2010;
 const IDM_SETTINGS: usize = 2011;
 const IDM_STOP: usize = 2012;
 const IDM_QUIT: usize = 2013;
+const IDM_TOGGLE_BAR: usize = 2014;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
@@ -1645,11 +1646,7 @@ unsafe extern "system" fn orb_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 });
                 let _ = ReleaseCapture();
                 if !dragged {
-                    if IsWindowVisible(st.hwnd_cmd).as_bool() {
-                        let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
-                    } else {
-                        st.show_command_box();
-                    }
+                    show_orb_menu(st.hwnd_host, hwnd, st);
                 }
                 LRESULT(0)
             }
@@ -1770,6 +1767,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let id = wparam.0 & 0xFFFF;
                 match id {
                     IDM_OPEN => st.show_command_box(),
+                    IDM_TOGGLE_BAR => {
+                        if IsWindowVisible(st.hwnd_cmd).as_bool() {
+                            let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                        } else {
+                            st.show_command_box();
+                        }
+                    }
                     IDM_LIVE => {
                         st.live_on = !st.live_on;
                         if st.live_on {
@@ -1824,6 +1828,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                     }
                     IDM_QUIT => {
+                        let _ = st.cmd_tx.send(GuiCommand::StopAll);
+                        let _ = st.cmd_tx.send(GuiCommand::Quit);
                         PostQuitMessage(0);
                     }
                     _ => {}
@@ -1836,6 +1842,34 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+unsafe fn show_orb_menu(host_hwnd: HWND, orb_hwnd: HWND, st: &AppUiState) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let chk = |on: bool| if on { MF_CHECKED.0 } else { MF_UNCHECKED.0 };
+        let bar_open = IsWindowVisible(st.hwnd_cmd).as_bool();
+        let toggle_lbl = if bar_open { w!("Hide Victor Bar") } else { w!("Open Victor Bar") };
+        let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE_BAR, toggle_lbl);
+        let _ = AppendMenuW(
+            menu,
+            windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(MF_STRING.0 | chk(st.live_on)),
+            IDM_LIVE,
+            w!("Live Voice && Vision"),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Setup && History..."));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_STOP, w!("Stop Everything (Esc x2)"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Close Victor (Stop Brain)"));
+
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(orb_hwnd, &mut rc);
+        let _ = SetForegroundWindow(host_hwnd);
+        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN, rc.left, rc.bottom + 4, None, host_hwnd, None);
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -1860,7 +1894,7 @@ unsafe fn show_tray_menu(hwnd: HWND, st: &AppUiState) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Setup & History..."));
         let _ = AppendMenuW(menu, MF_STRING, IDM_STOP, w!("Stop Everything (Esc x2)"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Quit Victor"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Close Victor (Stop Brain)"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
