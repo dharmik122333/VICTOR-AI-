@@ -27,11 +27,17 @@ pub const START_WAIT: Duration = Duration::from_secs(60);
 const KEEP_LINES: usize = 200;
 
 /// The bundled brain's Python for the client at `exe`:
-/// `<install>\bin\freefall-windows.exe` -> `<install>\brain\python\python.exe`.
+/// checks both `<install>\bin\freefall-windows.exe` -> `<install>\brain\python\python.exe`
+/// and root `<install>\Victor AI.exe` -> `<install>\brain\python\python.exe`.
 /// None outside an install (a cargo build, a copied binary).
 pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
-    let python = exe.parent()?.parent()?.join("brain").join("python").join("python.exe");
-    python.is_file().then_some(python)
+    let dir = exe.parent()?;
+    let at_root = dir.join("brain").join("python").join("python.exe");
+    if at_root.is_file() {
+        return Some(at_root);
+    }
+    let one_up = dir.parent()?.join("brain").join("python").join("python.exe");
+    one_up.is_file().then_some(one_up)
 }
 
 /// The brain command `freefall-brain.cmd` runs, on `addr`.

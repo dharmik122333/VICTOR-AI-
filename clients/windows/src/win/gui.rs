@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
@@ -99,6 +99,9 @@ const IDC_HIST_REPLAY_BTN: isize = 1209;
 const IDC_SET_CONFIRM_CHK: isize = 1214;
 const IDC_SET_LIVE_PROVIDER: isize = 1215;
 const IDC_SET_APIKEY: isize = 1216;
+const IDC_SET_GETKEY_BTN: isize = 1219;
+const IDC_SET_SHORTCUT_BTN: isize = 1220;
+const IDC_SET_KEYSTATUS: isize = 1221;
 
 // Tray Menu IDs
 const IDM_OPEN: usize = 2001;
@@ -274,7 +277,26 @@ impl AppUiState {
         }
     }
 
+    fn sync_key_status(&self) {
+        let needed = api_key_env_for_provider(&self.settings.provider)
+            .or_else(|| api_key_env_for_provider(&self.settings.live_provider));
+        let msg = match needed {
+            Some(var) if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) => {
+                format!("{var}: set")
+            }
+            Some(var) => format!("{var}: not set"),
+            None => "Local / no key needed".into(),
+        };
+        unsafe {
+            if let Ok(lbl) = GetDlgItem(Some(self.hwnd_settings), IDC_SET_KEYSTATUS as i32) {
+                let s = HSTRING::from(msg.as_str());
+                let _ = SetWindowTextW(lbl, &s);
+            }
+        }
+    }
+
     fn show_settings(&mut self) {
+        self.sync_key_status();
         unsafe {
             self.history = load_history_from(&self.history_path);
             if let Ok(lb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(self.hwnd_settings), IDC_HIST_LIST as i32) {
@@ -552,6 +574,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             .map_err(|e| format!("session worker: {e}"))?;
 
         let ui = &*(raw_ptr as *const AppUiState);
+        ui.sync_key_status();
         ui.show_command_box();
         if !ui.settings.onboarded {
             let _ = ShowWindow(hwnd_settings, SW_SHOW);
@@ -789,11 +812,12 @@ unsafe fn build_settings_controls(
             WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | 0x0020 /* ES_PASSWORD */,
             160,
             102,
-            348,
+            246,
             24,
             IDC_SET_APIKEY,
             font,
         );
+        child(hwnd, hinst, w!("BUTTON"), "Get Free Key", WS_TABSTOP.0, 412, 102, 96, 24, IDC_SET_GETKEY_BTN, font);
         child(hwnd, hinst, w!("STATIC"), "Safety Decider:", 0, 16, 134, 140, 22, 1211, font);
         child(
             hwnd,
@@ -899,7 +923,9 @@ unsafe fn build_settings_controls(
             Some(WPARAM(usize::from(s.confirmations))),
             Some(LPARAM(0)),
         );
-        child(hwnd, hinst, w!("BUTTON"), "Save Settings", WS_TABSTOP.0, 16, 308, 130, 28, IDC_SET_SAVE_BTN, bold);
+        child(hwnd, hinst, w!("BUTTON"), "Save Settings", WS_TABSTOP.0, 16, 308, 126, 28, IDC_SET_SAVE_BTN, bold);
+        child(hwnd, hinst, w!("BUTTON"), "Pin Shortcut", WS_TABSTOP.0, 148, 308, 118, 28, IDC_SET_SHORTCUT_BTN, font);
+        child(hwnd, hinst, w!("STATIC"), "", 0, 274, 314, 234, 20, IDC_SET_KEYSTATUS, font);
 
         child(hwnd, hinst, w!("STATIC"), "Recent History", 0, 16, 348, 200, 20, 1213, bold);
         child(
@@ -926,6 +952,36 @@ fn persist_user_env(name: &str, value: &str) {
         .args([name, value])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+fn create_user_shortcuts() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(|e| format!("exe path: {e}"))?;
+    let work = exe.parent().unwrap_or(&exe);
+    let ps = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $d = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Victor AI.lnk'; \
+         $m = Join-Path ([Environment]::GetFolderPath('Programs')) 'Victor AI.lnk'; \
+         foreach ($p in @($d, $m)) {{ \
+           $s = $ws.CreateShortcut($p); \
+           $s.TargetPath = '{}'; \
+           $s.WorkingDirectory = '{}'; \
+           $s.Description = 'Victor AI Desktop Assistant'; \
+           $s.Save(); \
+         }}",
+        exe.display().to_string().replace('\'', "''"),
+        work.display().to_string().replace('\'', "''"),
+    );
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("shortcut powershell: {e}"))?;
+    if !status.success() {
+        return Err("failed to create shortcut".into());
+    }
+    Ok(())
 }
 
 unsafe fn get_window_text_string(hwnd: HWND) -> String {
@@ -1402,12 +1458,20 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let _ = save_settings_to(&st.settings_path, &st.settings);
                     let _ = write_brain_toml_fields(&st.toml_path, &st.settings);
                     st.send_session_config();
+                    st.sync_key_status();
                     if let Some(env_name) = saved_env {
                         st.push_log(&format!("saved {env_name} and settings cleanly"));
                     } else {
                         st.push_log("settings saved (bundled brain restarts automatically; external brain needs restart)");
                     }
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                } else if id == IDC_SET_GETKEY_BTN {
+                    let _ = ShellExecuteW(None, w!("open"), w!("https://aistudio.google.com/apikey"), None, None, SW_SHOW);
+                } else if id == IDC_SET_SHORTCUT_BTN {
+                    match create_user_shortcuts() {
+                        Ok(()) => st.push_log("pinned Victor AI shortcut to Desktop and Start Menu"),
+                        Err(e) => st.push_log(&format!("shortcut error: {e}")),
+                    }
                 } else if id == IDC_HIST_REPLAY_BTN
                     && let Ok(lb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_HIST_LIST as i32)
                 {

@@ -19,7 +19,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 Set-StrictMode -Version Latest
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $Here = $PSScriptRoot
 $Root = (Resolve-Path -LiteralPath (Join-Path $Here "..")).Path
@@ -77,7 +79,7 @@ $PrevFlags = $env:RUSTFLAGS
 try {
   $env:CARGO_TARGET_DIR = $CargoTarget
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=victor --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows --bin victor-ai
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:CARGO_TARGET_DIR = $PrevTarget
@@ -85,12 +87,16 @@ try {
 }
 
 $BuiltExe = Join-Path $CargoTarget "release\freefall-windows.exe"
+$BuiltGuiExe = Join-Path $CargoTarget "release\victor-ai.exe"
 Copy-Item -LiteralPath $BuiltExe -Destination (Join-Path $Stage "bin\freefall-windows.exe") -Force
+Copy-Item -LiteralPath $BuiltGuiExe -Destination (Join-Path $Stage "Victor AI.exe") -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "bin") | Out-Null
 Copy-Item -LiteralPath $BuiltExe -Destination (Join-Path $Root "bin\freefall-windows.exe") -Force
 
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
-if ($LASTEXITCODE -ne 0) { throw "binary still depends on external Visual C++ runtime DLLs" }
+if ($LASTEXITCODE -ne 0) { throw "freefall-windows.exe still depends on external Visual C++ runtime DLLs" }
+& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "Victor AI.exe")
+if ($LASTEXITCODE -ne 0) { throw "Victor AI.exe still depends on external Visual C++ runtime DLLs" }
 
 Write-Host "2/5 Fetching & verifying PSF-signed embeddable Python $PythonVersion..."
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -106,7 +112,8 @@ function Get-FullDir([string] $Path) {
   [IO.Path]::GetFullPath($Path).Replace('/', '\').TrimEnd('\')
 }
 $PyDirFull = Get-FullDir $PyDir
-Expand-Archive -LiteralPath $Archive -DestinationPath $PyDir -Force
+if (Test-Path -LiteralPath $PyDir) { Remove-Item -LiteralPath $PyDir -Recurse -Force }
+[System.IO.Compression.ZipFile]::ExtractToDirectory($Archive, $PyDir)
 $Python = Join-Path $PyDir "python.exe"
 if (-not (Test-Path -LiteralPath $Python)) { throw "embed-amd64 archive missing python.exe" }
 
@@ -221,14 +228,13 @@ VICTOR AI - Portable Windows x64 App (by Dharmik)
 No Python, Git, Rust, or Visual Studio installation needed!
 
 How to run:
-1. Extract the whole Victor-AI-Windows-x64 folder anywhere (Desktop, C:\Victor, etc.).
-2. Double-click "Victor AI.cmd".
-   (Victor starts its bundled AI brain invisibly in the background and opens the bar.)
-3. In Victor Setup & History:
-   - Planner Provider: gemini:gemini-3.5-flash-lite
-   - Live Provider:    gemini-live:gemini-4-live
-   - API Key:          paste your free Google AI Studio key (https://aistudio.google.com/apikey)
-   - Click "Save Settings".
+1. Extract the whole Victor-AI-Windows-x64 folder anywhere (Desktop, Downloads, C:\Victor).
+2. Double-click "Victor AI.exe" (zero console window).
+   Victor silently runs its bundled Python brain in the background.
+3. In Victor Setup (opens automatically on first launch):
+   - Click "Get Free Key" for a Google AI Studio key (or set Ollama for 100% local)
+   - Paste it into "API Key (optional)"
+   - Click "Save Settings" (and optionally "Pin Shortcut" for Desktop + Start Menu icons)
 4. Click "Live" to talk hands-free, or type a command and press Enter!
    - Ctrl + Shift + Space toggles the Victor bar.
    - Esc twice stops any running task immediately.
@@ -242,7 +248,7 @@ Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Stag
 
 $ZipPath = Join-Path $DistRoot "Victor-AI-Windows-x64.zip"
 if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
-Compress-Archive -Path $Stage -DestinationPath $ZipPath -CompressionLevel Optimal
+[System.IO.Compression.ZipFile]::CreateFromDirectory($Stage, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $true)
 $ZipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash
 Write-Host "Built ZIP: $ZipPath (SHA256: $ZipHash)"
 
