@@ -1,13 +1,14 @@
 const SCENARIOS = {
   whatsapp: {
     mode: 'drive · Live (Gemini 4 Live)',
-    latency: 'UIA match 3.1 ms',
+    latency: 'UIA match 3.1 ms · Orb pulsing',
     lines: [
       { tag: 'YOU', cls: 'user', text: 'Open WhatsApp and search for Raj' },
+      { tag: 'ORB', cls: 'ok', text: 'Main bar vanished -> floating top emerald orb active' },
       { tag: 'ACT', cls: 'cmd', text: 'open "WhatsApp"  ->  AppsFolder UWP activated' },
       { tag: 'UIA', cls: 'ok', text: 'Matched [field "Search"] directly (0 vision calls)' },
       { tag: 'ACT', cls: 'cmd', text: 'click @Search  ->  type "Raj"  ->  press enter' },
-      { tag: 'SAY', cls: 'ok', text: 'Opened Raj\'s chat on WhatsApp.' }
+      { tag: 'SAY', cls: 'ok', text: "Opened Raj's chat on WhatsApp." }
     ]
   },
   guide: {
@@ -23,7 +24,7 @@ const SCENARIOS = {
   },
   typed: {
     mode: 'drive · Typed (Gemini 3.5 Flash Lite)',
-    latency: '500 RPD Free Tier · Auto-Hide Bar',
+    latency: '500 RPD Free Tier · Auto Fallback',
     lines: [
       { tag: 'YOU', cls: 'user', text: 'Open YouTube and search lo-fi beats' },
       { tag: 'UI', cls: '', text: 'Victor bar tucked away so keys hit browser cleanly' },
@@ -45,6 +46,8 @@ const SCENARIOS = {
   }
 };
 
+let streamTimer = null;
+
 function renderScenario(key) {
   const s = SCENARIOS[key];
   const body = document.getElementById('console-body');
@@ -52,11 +55,23 @@ function renderScenario(key) {
   const latEl = document.getElementById('console-latency');
   if (!s || !body) return;
 
+  if (streamTimer) {
+    clearInterval(streamTimer);
+    streamTimer = null;
+  }
+
   modeEl.textContent = s.mode;
   latEl.textContent = s.latency;
   body.innerHTML = '';
 
-  s.lines.forEach((item) => {
+  let idx = 0;
+  const appendLine = () => {
+    if (idx >= s.lines.length) {
+      clearInterval(streamTimer);
+      streamTimer = null;
+      return;
+    }
+    const item = s.lines[idx++];
     const row = document.createElement('div');
     row.className = 'log-line';
 
@@ -70,7 +85,10 @@ function renderScenario(key) {
     row.appendChild(tag);
     row.appendChild(msg);
     body.appendChild(row);
-  });
+  };
+
+  appendLine();
+  streamTimer = setInterval(appendLine, 210);
 }
 
 document.querySelectorAll('.preset-btn').forEach((btn) => {
@@ -92,6 +110,17 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   });
 });
 
+const orbStage = document.getElementById('orb-stage');
+const orbBtn = document.getElementById('toggle-orb-pulse');
+const orbStatus = document.getElementById('orb-status');
+if (orbStage && orbBtn && orbStatus) {
+  orbBtn.addEventListener('click', () => {
+    const speaking = orbStage.classList.toggle('speaking');
+    orbBtn.textContent = speaking ? 'Pause Pulse Preview' : 'Simulate Speaking Pulse';
+    orbStatus.textContent = speaking ? 'LIVE ORB · SPEAKING PULSE' : 'ORB · IDLE AT TOP';
+  });
+}
+
 const copyBtn = document.getElementById('copy-sha');
 if (copyBtn) {
   copyBtn.addEventListener('click', async () => {
@@ -112,10 +141,23 @@ const osNote = document.getElementById('os-note');
 if (osNote) {
   const ua = (navigator.userAgent || '').toLowerCase();
   if (!ua.includes('windows')) {
-    osNote.textContent = 'Note: You are browsing from a non-Windows device — the download below is for Windows 10 / 11 (x64).';
+    osNote.textContent = 'Note: Browsing from a non-Windows device — download targets Windows 10 / 11 (x64).';
   } else {
-    osNote.textContent = 'Windows x64 detected — ready to download and run (no Python or Git needed).';
+    osNote.textContent = 'Windows x64 detected — ready to unzip and launch Victor AI.exe directly.';
   }
 }
+
+const observer = new IntersectionObserver(
+  (entries) => {
+    entries.forEach((entry) => {
+      if (entry.isIntersecting) {
+        entry.target.classList.add('in');
+        observer.unobserve(entry.target);
+      }
+    });
+  },
+  { threshold: 0.1 }
+);
+document.querySelectorAll('.reveal').forEach((el) => observer.observe(el));
 
 renderScenario('whatsapp');

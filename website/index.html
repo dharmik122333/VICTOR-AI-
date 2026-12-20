@@ -3,21 +3,26 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VICTOR // WIN — Desktop Voice &amp; Screen Assistant for Windows</title>
-  <meta name="description" content="Download Victor AI for Windows 10 & 11. Sees your screen, clicks buttons through UI Automation, launches Store apps, and talks back live. Built by Dharmik." />
+  <title>VICTOR // WIN — Autonomous Windows Voice &amp; Screen Agent</title>
+  <meta name="description" content="Download Victor AI for Windows 10 & 11. Floating emerald orb, live voice control, Windows UI Automation, Store app launcher, and 0-ms system shortcuts. Built by Dharmik." />
+  <link rel="icon" type="image/png" href="assets/victor_logo.png" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div class="fx-bg" aria-hidden="true"></div>
+  <div class="fx-grid" aria-hidden="true"></div>
+
   <header class="topbar">
     <div class="wrap topbar-inner">
       <a href="#" class="brand">
-        <span class="brand-mark">V/</span>
+        <img src="assets/victor_logo.png" alt="Victor AI Logo" class="brand-logo" />
         <span>VICTOR</span>
         <span class="brand-tag">WIN64 · v0.3.0</span>
       </a>
       <nav class="nav-links">
         <a href="#install">Setup</a>
-        <a href="#specs">Inside</a>
+        <a href="#architecture">Pipeline</a>
+        <a href="#shortcuts">Shortcuts</a>
         <a href="#keys">API Keys</a>
         <a href="https://github.com/dharmik122333/VICTOR-AI-" target="_blank" rel="noopener">GitHub</a>
         <a href="downloads/Victor-AI-Windows-x64.zip" download="Victor-AI-Windows-x64.zip" class="nav-dl">Download .zip</a>
@@ -26,16 +31,16 @@
   </header>
 
   <main>
-    <section class="hero">
+    <section class="hero" style="border-top: 0;">
       <div class="wrap hero-grid">
         <div>
           <div class="kicker">
             <span class="dot"></span>
-            <span>Standalone Windows 10 &amp; 11 Build · Built by Dharmik</span>
+            <span>Latverian-Grade Windows 10 &amp; 11 Build · By Dharmik</span>
           </div>
-          <h1>A Windows assistant that <span class="accent">actually clicks</span> what it sees.</h1>
+          <h1>A Windows assistant that <span class="accent">rules your screen</span> live.</h1>
           <p class="lead">
-            Talk or type what you want done. Victor captures your monitor, finds real buttons via Windows UI Automation, draws live Direct2D guides, launches Store apps, and talks back through your speakers.
+            Speak or type a command. Victor vanishes into a floating emerald orb at the top of your screen, reads real Windows buttons via UI Automation, executes 0-ms system shortcuts, launches Store apps, and talks back through your speakers.
           </p>
 
           <div class="dl-box">
@@ -49,13 +54,40 @@
               <a href="https://github.com/dharmik122333/VICTOR-AI-" target="_blank" rel="noopener" class="btn-secondary">Source Code</a>
             </div>
             <div class="dl-meta">
-              <span>Victor-AI-Windows-x64.zip · 37.6 MB · Portable (no Git / Python needed)</span>
-              <button class="hash-btn" id="copy-sha" type="button" data-sha="00CDFCF79603FBBEF677921001518C8C25C5DCF22F2C226BE1EF7C29B336FC7D">Copy SHA-256</button>
+              <span>Victor-AI-Windows-x64.zip · 37.6 MB · Portable (no Python / Git / Rust)</span>
+              <button class="hash-btn" id="copy-sha" type="button" data-sha="801F5B896EA18D6BFBB64F6E25906CA48EF3E50B93A2BDCBDCD6ABD6342E685F">Copy SHA-256</button>
             </div>
             <div class="os-note" id="os-note"></div>
           </div>
         </div>
 
+        <div class="orb-stage speaking" id="orb-stage">
+          <div class="orb-wrap">
+            <div class="orb-halo"></div>
+            <div class="orb-ring-outer"></div>
+            <div class="orb-ring-inner"></div>
+            <img src="assets/victor_logo.png" alt="Floating Victor Orb" class="hero-emblem" />
+          </div>
+          <div class="wave-bars" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div class="orb-caption">
+            <strong id="orb-status">LIVE ORB · SPEAKING PULSE</strong>
+            Hides the main bar on Live start. Click the top logo anytime to pop Victor back open.
+          </div>
+          <button type="button" class="orb-btn" id="toggle-orb-pulse">Pause Pulse Preview</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="reveal">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-num">00 / LIVE EXECUTION FEED</div>
+            <h2>Watch Victor think and act</h2>
+          </div>
+        </div>
         <div class="console-card" aria-label="Interactive Victor behavior preview">
           <div class="console-head">
             <span class="console-title" id="console-mode">drive · Live (Gemini 4 Live)</span>
@@ -70,53 +102,87 @@
           <div class="console-body" id="console-body"></div>
           <div class="console-foot">
             <span>Ctrl+Shift+Space · Toggle Bar</span>
+            <span>Top Floating Orb · Click to Restore</span>
             <span>Esc ×2 · Hard Stop</span>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="install">
+    <section id="install" class="reveal">
       <div class="wrap">
         <div class="sec-head">
           <div>
             <div class="sec-num">01 / THREE STEPS</div>
-            <h2>No terminal build. Unzip and run.</h2>
+            <h2>No terminal build. Unzip and command.</h2>
           </div>
         </div>
         <div class="steps">
           <div class="step-card">
             <div class="step-idx">STEP 01</div>
             <h3>Download &amp; Extract</h3>
-            <p>Download <code>Victor-AI-Windows-x64.zip</code> above and unzip the folder anywhere (Desktop, Downloads, or <code>C:\Victor</code>). Everything is bundled inside.</p>
+            <p>Download <code>Victor-AI-Windows-x64.zip</code> and extract the entire folder anywhere (Desktop, Downloads, or <code>C:\Victor</code>). Everything is bundled inside.</p>
           </div>
           <div class="step-card">
             <div class="step-idx">STEP 02</div>
-            <h3>Open <code>Victor AI.exe</code></h3>
-            <p>Double-click <code>Victor AI.exe</code> (zero console window). Victor silently starts its bundled Python brain in the background and opens the desktop control bar.</p>
+            <h3>Run <code>Victor AI.exe</code></h3>
+            <p>Double-click <code>Victor AI.exe</code> — zero console window, zero VC++ DLL installs. Victor launches its bundled Python brain silently and opens dark-mode Setup.</p>
           </div>
           <div class="step-card">
             <div class="step-idx">STEP 03</div>
-            <h3>Paste API Key &amp; Go</h3>
-            <p>In <strong>Victor Setup</strong>, paste your key &rarr; click <strong>Save Settings</strong>, then hit <strong>Live</strong>. The bar vanishes into a floating top logo orb while speaking — click the orb anytime to pop it back open.</p>
+            <h3>Paste Key &amp; Go Live</h3>
+            <p>Click <strong>Get Free Key</strong>, paste your key, click <strong>Test Key</strong> &rarr; <strong>Save Settings</strong>, then hit <strong>Live</strong>. The bar vanishes into the glowing top orb.</p>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="specs">
+    <section id="architecture" class="reveal">
       <div class="wrap">
         <div class="sec-head">
           <div>
-            <div class="sec-num">02 / ENGINEERING</div>
-            <h2>What's actually inside the zip</h2>
+            <div class="sec-num">02 / EXECUTION PIPELINE</div>
+            <h2>How one voice command becomes a click</h2>
+          </div>
+        </div>
+        <div class="pipeline">
+          <div class="pipe-node">
+            <div class="pipe-tag">STAGE 01 · INPUT</div>
+            <h3>WASAPI Mic / Prompt</h3>
+            <p>Streams 24 kHz mono audio or typed prompts directly to the local WebSocket brain over loopback.</p>
+          </div>
+          <div class="pipe-node">
+            <div class="pipe-tag">STAGE 02 · ROUTER</div>
+            <h3>0-ms Fast-Path or AI</h3>
+            <p>Volume, media, snap, and screenshot commands fire immediately. Complex tasks route to Gemini Live or Flash with auto quota fallback.</p>
+          </div>
+          <div class="pipe-node">
+            <div class="pipe-tag">STAGE 03 · GROUND</div>
+            <h3>Windows UIA + WGC</h3>
+            <p>Matches real buttons, tabs, and inputs through UI Automation first, backed by DPI-aware Direct3D screen capture.</p>
+          </div>
+          <div class="pipe-node">
+            <div class="pipe-tag">STAGE 04 · ACT</div>
+            <h3>Gate + SendInput + Ink</h3>
+            <p>Safety gate blocks risky chords behind a 0.5 s pill lock; safe actions run via paced input, Direct2D overlays, and speaker playback.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="specs" class="reveal">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-num">03 / ENGINEERING</div>
+            <h2>What's forged inside the zip</h2>
           </div>
         </div>
         <div class="specs">
           <div class="spec-cell">
             <div class="spec-k">Native Win32 + Rust Client</div>
             <div class="spec-v">Zero external DLLs (+crt-static)</div>
-            <div class="spec-d">Compiled static-CRT binary with Per-Monitor V2 DPI scaling so 125% / 150% laptop displays never offset mouse coordinates.</div>
+            <div class="spec-d">Static-CRT binary with Per-Monitor V2 DPI scaling, dark titlebars, owner-drawn controls, and embedded transparent emblem icon.</div>
           </div>
           <div class="spec-cell">
             <div class="spec-k">Bundled Brain Runtime</div>
@@ -125,23 +191,45 @@
           </div>
           <div class="spec-cell">
             <div class="spec-k">UI Automation + Store Apps</div>
-            <div class="spec-v">AppsFolder + WinUI 3 Paced Clicks</div>
-            <div class="spec-d">Launches Store/UWP apps (WhatsApp, Instagram, Calculator) directly and resolves controls through Windows UIA in milliseconds.</div>
+            <div class="spec-v">AppsFolder + Paced Clicks</div>
+            <div class="spec-d">Launches Store/UWP apps (WhatsApp, Instagram, Settings, Store) and resolves controls through Windows UIA in milliseconds.</div>
           </div>
           <div class="spec-cell">
-            <div class="spec-k">Direct2D Overlay + WASAPI Audio</div>
-            <div class="spec-v">Click-through ink &amp; 24 kHz Voice</div>
-            <div class="spec-d">Draws boxes, arrows, step badges, and answer cards over your screen while masking password fields automatically.</div>
+            <div class="spec-k">Floating Orb + Direct2D</div>
+            <div class="spec-v">Per-Pixel Alpha &amp; 24 kHz Voice</div>
+            <div class="spec-d">Top-center floating logo pulses emerald while speaking, auto-hides the main bar on Live, and pairs with click-through guide ink.</div>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="keys">
+    <section id="shortcuts" class="reveal">
       <div class="wrap">
         <div class="sec-head">
           <div>
-            <div class="sec-num">03 / BRAIN MODELS</div>
+            <div class="sec-num">04 / ZERO-LLM SPEED</div>
+            <h2>Instant voice &amp; text shortcuts</h2>
+          </div>
+        </div>
+        <div class="shortcut-grid">
+          <div class="sc-item"><strong>"volume up" / "volume down"</strong><span>volumeup / volumedown</span></div>
+          <div class="sc-item"><strong>"mute" / "unmute"</strong><span>mute</span></div>
+          <div class="sc-item"><strong>"play pause"</strong><span>mediaplaypause</span></div>
+          <div class="sc-item"><strong>"next track" / "prev track"</strong><span>medianext / prev</span></div>
+          <div class="sc-item"><strong>"maximize window"</strong><span>win + up</span></div>
+          <div class="sc-item"><strong>"minimize window"</strong><span>win + down</span></div>
+          <div class="sc-item"><strong>"snap left" / "snap right"</strong><span>win + left / right</span></div>
+          <div class="sc-item"><strong>"show desktop"</strong><span>win + d</span></div>
+          <div class="sc-item"><strong>"take screenshot"</strong><span>win + shift + s</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="keys" class="reveal">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-num">05 / BRAIN MODELS</div>
             <h2>Pick any free or local AI brain</h2>
           </div>
         </div>
@@ -153,42 +241,42 @@
 
         <div class="tab-panel active" id="tab-gemini">
           <ol>
-            <li>Create a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener"><strong>aistudio.google.com/apikey</strong></a>.</li>
-            <li>Inside <strong>Victor Setup</strong>, keep defaults: Planner = <code>gemini:gemini-3.5-flash-lite</code> (500 requests/day free) and Live = <code>gemini-live:gemini-4-live</code>.</li>
-            <li>Paste your key into <strong>API Key</strong> and click <strong>Save Settings</strong>. Victor reconnects automatically.</li>
+            <li>Create a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener"><strong>aistudio.google.com/apikey</strong></a> (or click <strong>Get Free Key</strong> inside Victor Setup).</li>
+            <li>Keep the preset defaults: Planner = <code>gemini:gemini-3.5-flash-lite</code> (auto fallback on quota!) and Live = <code>gemini-live:gemini-4-live</code>.</li>
+            <li>Paste your key into <strong>API Key</strong>, click <strong>Test Key</strong>, then <strong>Save Settings</strong>. Victor reconnects automatically.</li>
           </ol>
         </div>
 
         <div class="tab-panel" id="tab-ollama">
           <ol>
             <li>Install <a href="https://ollama.com" target="_blank" rel="noopener"><strong>Ollama</strong></a> on Windows and pull a vision model: <code>ollama pull qwen2.5vl:7b</code>.</li>
-            <li>Keep <code>ollama serve</code> running locally (no API key or internet limits).</li>
-            <li>Set Planner Provider in <strong>Victor Setup</strong> to <code>ollama:qwen2.5vl:7b</code> and click <strong>Save Settings</strong>.</li>
+            <li>Keep <code>ollama serve</code> running locally (no API key or internet quota limits).</li>
+            <li>Pick <code>ollama:qwen2.5vl:7b</code> in <strong>Victor Setup</strong> and click <strong>Save Settings</strong>.</li>
           </ol>
         </div>
 
         <div class="tab-panel" id="tab-other">
           <ol>
-            <li><strong>OpenRouter:</strong> Set Planner to <code>openrouter:nvidia/nemotron-3.5-super-vl:free</code> (or <code>openrouter:anthropic/claude-haiku-5.5</code>) and paste your <code>sk-or-...</code> key into <strong>API Key</strong>.</li>
-            <li><strong>OpenAI / Anthropic:</strong> Set <code>openai:gpt-6-luna</code> or <code>anthropic:&lt;model&gt;</code> and paste your key into <strong>API Key</strong>.</li>
-            <li><strong>ChatGPT Plan (Codex CLI):</strong> Run <code>codex login</code> once, then set Planner Provider to <code>chatgpt:</code>.</li>
+            <li><strong>OpenRouter:</strong> Select <code>openrouter:nvidia/nemotron-3.5-super-vl:free</code> (or <code>openrouter:anthropic/claude-haiku-5.5</code>) and paste your <code>sk-or-...</code> key.</li>
+            <li><strong>OpenAI / Anthropic:</strong> Pick <code>openai:gpt-6-luna</code> or <code>anthropic:claude-sonnet-4-6</code> and paste your key into <strong>API Key</strong>.</li>
+            <li><strong>ChatGPT Plan (Codex CLI):</strong> Run <code>codex login</code> once, then select <code>chatgpt:</code>.</li>
           </ol>
         </div>
       </div>
     </section>
 
-    <section>
+    <section class="reveal">
       <div class="wrap keys-grid">
         <div class="kv-list">
           <div class="kv-item"><strong>Toggle Victor Bar</strong><span><code>Ctrl + Shift + Space</code></span></div>
           <div class="kv-item"><strong>Emergency Stop (Anytime)</strong><span><code>Esc</code> twice quickly</span></div>
-          <div class="kv-item"><strong>Fast Button Clicking</strong><span>Pick open app in <strong>Target</strong> dropdown</span></div>
-          <div class="kv-item"><strong>Confirmations</strong><span><code>0.5 s</code> pill lock on <code>Alt+F4</code> / deletes</span></div>
+          <div class="kv-item"><strong>Restore Hidden Bar</strong><span>Click floating top <strong>Logo Orb</strong></span></div>
+          <div class="kv-item"><strong>Confirmations Toggle</strong><span>Checkbox inside <strong>Victor Setup</strong></span></div>
         </div>
         <div class="notice-box">
           <strong>Windows SmartScreen / Smart App Control note</strong>
           <p style="margin-top: 8px;">
-            The bundled Python runtime is signed by the Python Software Foundation and Microsoft, while <code>Victor AI.exe</code> is currently an unsigned open-source build. Windows Defender SmartScreen may show "More info &rarr; Run anyway" on first launch, and Windows 11 <em>Smart App Control</em> (if turned on strictly) can block unsigned executables until a code-signing certificate is added.
+            The bundled Python runtime is signed by the Python Software Foundation and Microsoft, while <code>Victor AI.exe</code> is currently an unsigned open-source build. Windows Defender SmartScreen may show &ldquo;More info &rarr; Run anyway&rdquo; on first launch, and Windows 11 <em>Smart App Control</em> (if turned on strictly) can block unsigned executables until a code-signing certificate is added.
           </p>
         </div>
       </div>

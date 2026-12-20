@@ -236,8 +236,11 @@ impl AppUiState {
         render_orb_layered(self);
         unsafe {
             let _ = ShowWindow(self.hwnd_orb, SW_SHOWNA);
-            if self.live_on || self.mic_holding {
-                let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 45, None);
+            let active_speak = self.orb_model_speaking || self.orb_user_speaking || self.mic_holding;
+            if active_speak {
+                let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 75, None);
+            } else if self.live_on {
+                let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 140, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER);
             }
@@ -1464,11 +1467,22 @@ fn render_orb_layered(st: &AppUiState) {
         let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), size * size * 4);
 
         let logo_half = logo_draw * 0.5;
+        let max_r_sq = (outer_r + 2.5) * (outer_r + 2.5);
         for y in 0..size {
+            let dy = (y as f32) + 0.5 - cy;
+            let dy_sq = dy * dy;
             for x in 0..size {
                 let dx = (x as f32) + 0.5 - cx;
-                let dy = (y as f32) + 0.5 - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
+                let dist_sq = dx * dx + dy_sq;
+                let idx = (y * size + x) * 4;
+                if dist_sq > max_r_sq {
+                    dst[idx] = 0;
+                    dst[idx + 1] = 0;
+                    dst[idx + 2] = 0;
+                    dst[idx + 3] = 0;
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
 
                 let mut out_b = 0.0f32;
                 let mut out_g = 0.0f32;
@@ -1544,7 +1558,6 @@ fn render_orb_layered(st: &AppUiState) {
                     }
                 }
 
-                let idx = (y * size + x) * 4;
                 dst[idx] = out_b.clamp(0.0, 255.0) as u8;
                 dst[idx + 1] = out_g.clamp(0.0, 255.0) as u8;
                 dst[idx + 2] = out_r.clamp(0.0, 255.0) as u8;
@@ -1955,7 +1968,7 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
                 st.orb_model_speaking = act.active;
             }
             if unsafe { IsWindowVisible(st.hwnd_orb).as_bool() } {
-                render_orb_layered(st);
+                st.show_orb();
             }
         }
         GuiEvent::FrameHold(_) => {}
@@ -2517,7 +2530,7 @@ fn run_session_worker(
                 need_reconnect = true;
                 continue;
             }
-            let pump_ms = if c.live_on() || c.mic_active() { 8 } else { 15 };
+            let pump_ms = if c.live_on() || c.mic_active() { 6 } else { 10 };
             if let Err(e) = c.pump_drain(Duration::from_millis(pump_ms)) {
                 notify(GuiEvent::Status(format!("session closed: {e}")));
                 need_reconnect = true;
@@ -2526,11 +2539,11 @@ fn run_session_worker(
             let cmd_ran = c.results.len() != prev_results;
             prev_results = c.results.len();
             let frame_interval = if c.live_on() {
-                Duration::from_millis(400)
+                Duration::from_millis(750)
             } else {
-                Duration::from_millis(450)
+                Duration::from_millis(1000)
             };
-            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(140)) || last_frame.elapsed() >= frame_interval
+            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(120)) || last_frame.elapsed() >= frame_interval
             {
                 let _ = c.capture_once();
                 last_frame = Instant::now();
