@@ -130,6 +130,10 @@ pub struct GuiSettings {
     pub stt: String,
     #[serde(default)]
     pub onboarded: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default)]
+    pub auto_wake_on_speech: bool,
 }
 
 fn default_true() -> bool {
@@ -177,6 +181,8 @@ impl Default for GuiSettings {
             decider: default_decider(),
             stt: default_stt(),
             onboarded: false,
+            launch_at_startup: false,
+            auto_wake_on_speech: false,
         }
     }
 }

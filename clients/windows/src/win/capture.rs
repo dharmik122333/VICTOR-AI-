@@ -46,10 +46,14 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("capture: {what}: {e}")
 }
 
+type StagingCache = Option<((u32, u32, u32), ID3D11Texture2D)>;
+type EncodedCache = Option<(u64, u32, u32, Vec<u8>)>;
+
 struct D3d {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    staging: std::cell::RefCell<StagingCache>,
 }
 
 impl D3d {
@@ -84,24 +88,40 @@ impl D3d {
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .and_then(|i| i.cast())
             .map_err(err("WinRT device"))?;
-        Ok(D3d { device, context, winrt })
+        Ok(D3d {
+            device,
+            context,
+            winrt,
+            staging: std::cell::RefCell::new(None),
+        })
     }
 
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: valid out pointer; the staging texture is created, copied,
-        // mapped and unmapped on this thread, and read only while mapped.
+        // SAFETY: valid out pointer; the staging texture is cached per
+        // (width, height, format) on this thread, copied, mapped and unmapped
+        // cleanly on each readback.
         unsafe {
             texture.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.MiscFlags = 0;
-            let mut staging: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(err("staging texture"))?;
-            let staging = staging.ok_or("capture: no staging texture")?;
+            let key = (desc.Width, desc.Height, desc.Format.0 as u32);
+            let staging = {
+                let mut cache = self.staging.borrow_mut();
+                if cache.as_ref().is_some_and(|(k, _)| *k == key) {
+                    cache.as_ref().unwrap().1.clone()
+                } else {
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.MiscFlags = 0;
+                    let mut tex: Option<ID3D11Texture2D> = None;
+                    self.device
+                        .CreateTexture2D(&desc, None, Some(&mut tex))
+                        .map_err(err("staging texture"))?;
+                    let tex = tex.ok_or("capture: no staging texture")?;
+                    *cache = Some((key, tex.clone()));
+                    tex
+                }
+            };
             self.context.CopyResource(&staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -253,6 +273,8 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Fast frame-diff cache: (fnv64, width, height, jpeg) to skip unchanged WIC encodes.
+    last_encoded: std::cell::RefCell<EncodedCache>,
 }
 
 impl WinCapture {
@@ -277,6 +299,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            last_encoded: std::cell::RefCell::new(None),
         })
     }
 
@@ -333,13 +356,39 @@ impl WinCapture {
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
         let img = frame::fit(img, frame::MAX_EDGE);
+        let hash = fnv64_strided(&img.data);
+        if let Some((h, w, hgt, jpeg)) = self.last_encoded.borrow().as_ref()
+            && *h == hash
+            && *w == img.width
+            && *hgt == img.height
+        {
+            return Ok(Frame {
+                jpeg: jpeg.clone(),
+                width: img.width,
+                height: img.height,
+                owner,
+            });
+        }
+        let jpeg = self.jpeg.encode(&img)?;
+        *self.last_encoded.borrow_mut() = Some((hash, img.width, img.height, jpeg.clone()));
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
+            jpeg,
             width: img.width,
             height: img.height,
             owner,
         })
     }
+}
+
+fn fnv64_strided(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let step = (bytes.len() / 2048).max(1);
+    for &b in bytes.iter().step_by(step) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h ^= bytes.len() as u64;
+    h
 }
 
 fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {

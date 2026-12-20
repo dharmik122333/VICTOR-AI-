@@ -27,6 +27,7 @@ pub mod frame;
 pub mod gui;
 pub mod hooks;
 pub mod keys;
+pub mod memory;
 pub mod overlay;
 pub mod uia;
 pub mod winlist;

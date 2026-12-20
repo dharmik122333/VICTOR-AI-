@@ -64,6 +64,13 @@ unsafe fn detect_format(pwfx: *const WAVEFORMATEX) -> Result<(RawFormat, u32, u1
     }
 }
 
+static GLOBAL_MIC_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Latest lock-free WASAPI mic RMS amplitude (`0.0..=1.0`) for UI orb reactivity.
+pub fn global_mic_level() -> f32 {
+    f32::from_bits(GLOBAL_MIC_LEVEL_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
+
 pub struct WinAudio {
     mic_running: Arc<AtomicBool>,
     mic_level_bits: Arc<AtomicU32>,
@@ -156,6 +163,7 @@ impl Audio for WinAudio {
             r.flush();
         }
         self.mic_level_bits.store(0, Ordering::Relaxed);
+        GLOBAL_MIC_LEVEL_BITS.store(0, Ordering::Relaxed);
     }
 
     fn drain_mic_pcm(&mut self) -> Vec<Vec<u8>> {
@@ -306,7 +314,9 @@ fn run_capture_thread(
                     while r.chunks.len() > 250 {
                         r.chunks.pop_front();
                     }
-                    level_bits.store(r.level().to_bits(), Ordering::Relaxed);
+                    let bits = r.level().to_bits();
+                    level_bits.store(bits, Ordering::Relaxed);
+                    GLOBAL_MIC_LEVEL_BITS.store(bits, Ordering::Relaxed);
                 }
                 let _ = cap.ReleaseBuffer(frames_avail);
             }

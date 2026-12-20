@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::Backends;
+use freefall_client_core::backend::{Backends, OpenLauncher};
 use freefall_client_core::owner;
 use freefall_client_core::privacy::{CaptureScope, TargetBinding, private_display};
 use freefall_client_core::protocol::{ConfirmReply, Mode};
@@ -64,8 +64,9 @@ use crate::gui::{
     gui_settings_path, home_dir, is_newer_version, load_history_from, load_settings_from, save_settings_to,
     write_brain_toml_fields,
 };
+use crate::memory::{self, MemoryAction, MemoryFile, RoutineStep};
 use crate::win;
-use crate::win::audio::WinAudio;
+use crate::win::audio::{WinAudio, global_mic_level};
 use crate::win::launcher::WinLauncher;
 use crate::win::monitor::Monitor;
 use crate::win::overlay::WinOverlayWindow;
@@ -77,7 +78,10 @@ const HOTKEY_TOGGLE_ID: i32 = 1;
 const TRAY_UID: u32 = 1;
 const CONFIRM_TICK_TIMER: usize = 201;
 const ORB_PULSE_TIMER: usize = 202;
+const CAPTION_HIDE_TIMER: usize = 203;
 const ORB_SIZE: i32 = 88;
+const CAPTION_W: i32 = 420;
+const CAPTION_H: i32 = 34;
 const LOGO_64_BGRA: &[u8] = include_bytes!("../../assets/victor_logo_64.bgra");
 const LOGO_16_BGRA: &[u8] = include_bytes!("../../assets/victor_logo_16.bgra");
 
@@ -118,6 +122,11 @@ const IDC_SET_KEYSTATUS: isize = 1221;
 const IDC_SET_TESTKEY_BTN: isize = 1222;
 const IDC_SET_UPDATE_BTN: isize = 1223;
 const IDC_SET_VOICE_BTN: isize = 1224;
+const IDC_SET_STARTUP_CHK: isize = 1225;
+const IDC_SET_WAKE_CHK: isize = 1226;
+const IDC_SET_OLLAMA_BTN: isize = 1227;
+const IDC_SET_MEMORY_BTN: isize = 1228;
+const IDC_CAPTION_TEXT: isize = 1301;
 
 // Tray Menu IDs
 const IDM_OPEN: usize = 2001;
@@ -145,24 +154,26 @@ const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_SCROLLCARET_MSG: u32 = 0x00B7;
 const EM_REPLACESEL_MSG: u32 = 0x00C2;
 
-// Website-matched obsidian + #ff5722 palette (COLORREF is 0x00BBGGRR)
-const CLR_BG_DARK: u32 = 0x0010_0D0C; // #0c0d10
-const CLR_BG_INPUT: u32 = 0x001F_1816; // #16181f
-const CLR_BG_BTN: u32 = 0x002B_2320; // #20232b
-const CLR_BG_BTN_PRESS: u32 = 0x003A_302B;
-const CLR_ACCENT_ORANGE: u32 = 0x0022_57FF; // #ff5722
-const CLR_ACCENT_ORANGE_PRESS: u32 = 0x001B_44D4;
-const CLR_ACCENT_GREEN: u32 = 0x004A_9E22; // #229e4a (Live active / Approve)
+// Doctor Doom emerald-steel palette (COLORREF is 0x00BBGGRR)
+const CLR_BG_DARK: u32 = 0x0006_0804; // #040806
+const CLR_BG_INPUT: u32 = 0x000E_1309; // #09130e
+const CLR_BG_BTN: u32 = 0x0015_1D0E; // #0e1d15
+const CLR_BG_BTN_PRESS: u32 = 0x0021_3117;
+const CLR_ACCENT_ORANGE: u32 = 0x0046_A316; // #16a34a Doom emerald primary
+const CLR_ACCENT_ORANGE_PRESS: u32 = 0x003D_8015; // #15803d
+const CLR_ACCENT_GREEN: u32 = 0x005E_C522; // #22c55e (Live active / Approve)
 const CLR_ACCENT_RED: u32 = 0x002A_22A6; // #a6222a (Stop / Deny)
-const CLR_BORDER: u32 = 0x0040_342E;
-const CLR_TEXT_MAIN: u32 = 0x00E6_EDEF; // #efede6
-const CLR_TEXT_MUTED: u32 = 0x00A6_9B90;
+const CLR_BORDER: u32 = 0x0026_331C; // #1c3326
+const CLR_TEXT_MAIN: u32 = 0x00EE_F4EA; // #eaf4ee
+const CLR_TEXT_MUTED: u32 = 0x009A_A88E; // #8ea89a
 
 struct AppUiState {
     settings: GuiSettings,
     settings_path: PathBuf,
     toml_path: PathBuf,
     history_path: PathBuf,
+    memory_path: PathBuf,
+    memory: MemoryFile,
     history: Vec<HistoryItem>,
     cmd_tx: Sender<GuiCommand>,
     ev_tx: Sender<GuiEvent>,
@@ -182,11 +193,13 @@ struct AppUiState {
     hwnd_confirm: HWND,
     hwnd_settings: HWND,
     hwnd_orb: HWND,
+    hwnd_caption: HWND,
 
     orb_phase: u32,
     orb_user_speaking: bool,
     orb_model_speaking: bool,
     orb_drag: Option<(POINT, POINT)>,
+    wake_hits: u32,
 
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -233,6 +246,39 @@ impl AppUiState {
         }
     }
 
+    fn show_caption(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(self.hwnd_orb, &mut rc);
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            let x = (rc.left + ORB_SIZE / 2 - CAPTION_W / 2).clamp(12, (sw - CAPTION_W - 12).max(12));
+            let y = rc.bottom + 6;
+            if let Ok(lbl) = GetDlgItem(Some(self.hwnd_caption), IDC_CAPTION_TEXT as i32) {
+                let mut shown = trimmed.to_string();
+                if shown.chars().count() > 68 {
+                    shown = shown.chars().take(65).collect::<String>() + "...";
+                }
+                let s = HSTRING::from(shown.as_str());
+                let _ = SetWindowTextW(lbl, &s);
+            }
+            let _ = SetWindowPos(
+                self.hwnd_caption,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                CAPTION_W,
+                CAPTION_H,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(self.hwnd_caption, SW_SHOWNA);
+            let _ = SetTimer(Some(self.hwnd_caption), CAPTION_HIDE_TIMER, 3500, None);
+        }
+    }
+
     fn show_orb(&self) {
         render_orb_layered(self);
         unsafe {
@@ -240,7 +286,7 @@ impl AppUiState {
             let active_speak = self.orb_model_speaking || self.orb_user_speaking || self.mic_holding;
             if active_speak {
                 let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 75, None);
-            } else if self.live_on {
+            } else if self.live_on || self.settings.auto_wake_on_speech {
                 let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 140, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER);
@@ -457,6 +503,8 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
     let settings_path = gui_settings_path(&home);
     let toml_path = brain_config_path(&home);
     let history_path = gui_history_path(&home);
+    let mem_path = memory::memory_path(&home);
+    let memory = memory::load_or_init_memory(&mem_path);
     let mut settings = load_settings_from(&settings_path);
     settings.mode = initial_mode.as_str().into();
     if initial_private.is_some() {
@@ -474,6 +522,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         register_class(w!("FreefallConfirmPill"), Some(confirm_proc), hinst.into());
         register_class(w!("FreefallSettingsWnd"), Some(settings_proc), hinst.into());
         register_class(w!("FreefallLogoOrb"), Some(orb_proc), hinst.into());
+        register_class(w!("FreefallCaptionPill"), Some(caption_proc), hinst.into());
 
         let hwnd_host = CreateWindowExW(
             Default::default(),
@@ -533,9 +582,9 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             w!("Victor Setup & History"),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
             (sw - 560) / 2,
-            ((sh - 586) / 2 - 40).max(24),
+            ((sh - 640) / 2 - 20).max(20),
             560,
-            586,
+            640,
             None,
             None,
             Some(hinst.into()),
@@ -562,6 +611,23 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             None,
         )
         .map_err(|e| format!("logo orb: {e}"))?;
+
+        let hwnd_caption = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("FreefallCaptionPill"),
+            w!("Victor Caption"),
+            WS_POPUP | WS_BORDER,
+            (sw - CAPTION_W) / 2,
+            106,
+            CAPTION_W,
+            CAPTION_H,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .map_err(|e| format!("caption pill: {e}"))?;
+        apply_dark_chrome(hwnd_caption);
 
         let font_ui = CreateFontW(
             -15,
@@ -606,6 +672,19 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         build_cmd_controls(hwnd_cmd, hinst.into(), font_ui, font_bold, &settings);
         build_confirm_controls(hwnd_confirm, hinst.into(), font_ui, font_bold);
         build_settings_controls(hwnd_settings, hinst.into(), font_ui, font_bold, &settings);
+        child(
+            hwnd_caption,
+            hinst.into(),
+            w!("STATIC"),
+            "",
+            0x0001 /* SS_CENTER */,
+            10,
+            7,
+            CAPTION_W - 20,
+            20,
+            IDC_CAPTION_TEXT,
+            font_bold,
+        );
 
         let history = load_history_from(&history_path);
         let state = Box::new(AppUiState {
@@ -613,6 +692,8 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             settings_path,
             toml_path,
             history_path,
+            memory_path: mem_path,
+            memory,
             history,
             cmd_tx: cmd_tx.clone(),
             ev_tx: ev_tx.clone(),
@@ -631,10 +712,12 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             hwnd_confirm,
             hwnd_settings,
             hwnd_orb,
+            hwnd_caption,
             orb_phase: 0,
             orb_user_speaking: false,
             orb_model_speaking: false,
             orb_drag: None,
+            wake_hits: 0,
             bg_brush,
             input_brush,
             font_ui,
@@ -648,6 +731,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         SetWindowLongPtrW(hwnd_confirm, GWLP_USERDATA, raw_ptr);
         SetWindowLongPtrW(hwnd_settings, GWLP_USERDATA, raw_ptr);
         SetWindowLongPtrW(hwnd_orb, GWLP_USERDATA, raw_ptr);
+        SetWindowLongPtrW(hwnd_caption, GWLP_USERDATA, raw_ptr);
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -1054,12 +1138,52 @@ unsafe fn build_settings_controls(
             Some(WPARAM(usize::from(s.confirmations))),
             Some(LPARAM(0)),
         );
-        child(hwnd, hinst, w!("BUTTON"), "Save Settings", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 16, 308, 118, 28, IDC_SET_SAVE_BTN, bold);
-        child(hwnd, hinst, w!("BUTTON"), "Pin Shortcut", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 140, 308, 108, 28, IDC_SET_SHORTCUT_BTN, font);
-        child(hwnd, hinst, w!("BUTTON"), "Check Updates", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 254, 308, 114, 28, IDC_SET_UPDATE_BTN, font);
-        child(hwnd, hinst, w!("STATIC"), "", 0, 376, 314, 164, 20, IDC_SET_KEYSTATUS, font);
+        let c_startup = child(
+            hwnd,
+            hinst,
+            w!("BUTTON"),
+            "Start Victor with Windows (Startup folder)",
+            BS_AUTOCHECKBOX_U32 | WS_TABSTOP.0,
+            16,
+            302,
+            460,
+            22,
+            IDC_SET_STARTUP_CHK,
+            font,
+        );
+        SendMessageW(
+            c_startup,
+            BM_SETCHECK,
+            Some(WPARAM(usize::from(s.launch_at_startup))),
+            Some(LPARAM(0)),
+        );
+        let c_wake = child(
+            hwnd,
+            hinst,
+            w!("BUTTON"),
+            "Auto-wake Live on sustained speech (0 idle API)",
+            BS_AUTOCHECKBOX_U32 | WS_TABSTOP.0,
+            16,
+            328,
+            460,
+            22,
+            IDC_SET_WAKE_CHK,
+            font,
+        );
+        SendMessageW(
+            c_wake,
+            BM_SETCHECK,
+            Some(WPARAM(usize::from(s.auto_wake_on_speech))),
+            Some(LPARAM(0)),
+        );
+        child(hwnd, hinst, w!("BUTTON"), "Save Settings", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 16, 360, 118, 28, IDC_SET_SAVE_BTN, bold);
+        child(hwnd, hinst, w!("BUTTON"), "Pin Shortcut", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 140, 360, 100, 28, IDC_SET_SHORTCUT_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Check Updates", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 246, 360, 106, 28, IDC_SET_UPDATE_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Local Ollama", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 358, 360, 96, 28, IDC_SET_OLLAMA_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Memory", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 460, 360, 68, 28, IDC_SET_MEMORY_BTN, font);
+        child(hwnd, hinst, w!("STATIC"), "", 0, 16, 394, 512, 18, IDC_SET_KEYSTATUS, font);
 
-        child(hwnd, hinst, w!("STATIC"), "Recent History", 0, 16, 348, 200, 20, 1213, bold);
+        child(hwnd, hinst, w!("STATIC"), "Recent History", 0, 16, 418, 200, 20, 1213, bold);
         child(
             hwnd,
             hinst,
@@ -1067,13 +1191,13 @@ unsafe fn build_settings_controls(
             "",
             WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY_U32 | WS_TABSTOP.0,
             16,
-            372,
+            442,
             512,
-            106,
+            104,
             IDC_HIST_LIST,
             font,
         );
-        child(hwnd, hinst, w!("BUTTON"), "Replay Selected", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 16, 488, 144, 28, IDC_HIST_REPLAY_BTN, font);
+        child(hwnd, hinst, w!("BUTTON"), "Replay Selected", BS_OWNERDRAW_U32 | WS_TABSTOP.0, 16, 554, 144, 28, IDC_HIST_REPLAY_BTN, font);
     }
 }
 
@@ -1387,6 +1511,179 @@ unsafe fn apply_dark_chrome(hwnd: HWND) {
             std::ptr::from_ref(&round).cast(),
             std::mem::size_of::<i32>() as u32,
         );
+        let backdrop: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Win11 Acrylic, ignored on Win10)
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38), // DWMWA_SYSTEMBACKDROP_TYPE
+            std::ptr::from_ref(&backdrop).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+fn set_startup_shortcut(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(|e| format!("exe path: {e}"))?;
+    let work = exe.parent().unwrap_or(&exe);
+    let ps = if enabled {
+        format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $p = Join-Path ([Environment]::GetFolderPath('Startup')) 'Victor AI.lnk'; \
+             $s = $ws.CreateShortcut($p); \
+             $s.TargetPath = '{}'; \
+             $s.WorkingDirectory = '{}'; \
+             $s.Description = 'Victor AI Desktop Assistant'; \
+             $s.Save();",
+            exe.display().to_string().replace('\'', "''"),
+            work.display().to_string().replace('\'', "''"),
+        )
+    } else {
+        "$p = Join-Path ([Environment]::GetFolderPath('Startup')) 'Victor AI.lnk'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }".into()
+    };
+    let st = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("startup powershell: {e}"))?;
+    if !st.success() {
+        return Err("failed to update Startup shortcut".into());
+    }
+    Ok(())
+}
+
+fn spawn_ollama_check(host_hwnd: isize, tx: Sender<GuiEvent>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    thread::spawn(move || {
+        let py = find_python_for_helper();
+        let script = r#"
+import json, urllib.request
+try:
+    with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=3) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+        names = [m.get("name", "") for m in data.get("models", [])]
+        print("OK " + (",".join(names) if names else "none"))
+except Exception:
+    print("OFFLINE")
+"#;
+        let out = std::process::Command::new(py)
+            .args(["-I", "-B", "-c", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(res) => {
+                let s = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                if let Some(models) = s.strip_prefix("OK ") {
+                    if models == "none" {
+                        emit_async_note(
+                            host_hwnd,
+                            &tx,
+                            Some("Ollama up — pull model".into()),
+                            "Ollama is running! Run: ollama pull qwen2.5vl:7b, then pick ollama:qwen2.5vl:7b in Setup.".into(),
+                        );
+                    } else {
+                        emit_async_note(
+                            host_hwnd,
+                            &tx,
+                            Some("Ollama ready (offline)".into()),
+                            format!("Ollama ready locally with models: {models}. Pick ollama:<model> and click Save Settings."),
+                        );
+                    }
+                } else {
+                    unsafe {
+                        let _ = ShellExecuteW(None, w!("open"), w!("https://ollama.com/download"), None, None, SW_SHOW);
+                    }
+                    emit_async_note(
+                        host_hwnd,
+                        &tx,
+                        Some("Install Ollama (opened)".into()),
+                        "Ollama not running on 127.0.0.1:11434 — opened https://ollama.com/download for 100% offline AI.".into(),
+                    );
+                }
+            }
+            Err(e) => emit_async_note(
+                host_hwnd,
+                &tx,
+                Some("Ollama check error".into()),
+                format!("ollama check failed: {e}"),
+            ),
+        }
+    });
+}
+
+fn send_key_chord_now(chord: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        SendInput, VIRTUAL_KEY,
+    };
+    let mut vks: Vec<(u16, bool)> = Vec::new();
+    for part in chord.split('+') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(crate::keys::Vk::Code(vk)) = crate::keys::virtual_key(p) {
+            vks.push((vk, crate::keys::is_extended(p)));
+        }
+    }
+    if vks.is_empty() {
+        return;
+    }
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
+    for &(vk, ext) in &vks {
+        let flags = if ext { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+    for &(vk, ext) in vks.iter().rev() {
+        let flags = if ext {
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+        } else {
+            KEYEVENTF_KEYUP
+        };
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+unsafe extern "system" fn caption_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppUiState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => {
+                dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false)
+            }
+            WM_TIMER if wparam.0 == CAPTION_HIDE_TIMER => {
+                let _ = KillTimer(Some(hwnd), CAPTION_HIDE_TIMER);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
     }
 }
 
@@ -1417,9 +1714,10 @@ fn render_orb_layered(st: &AppUiState) {
         let cx = (size as f32) * 0.5;
         let cy = (size as f32) * 0.5;
 
-        let active_speak = st.orb_model_speaking || st.orb_user_speaking || st.mic_holding;
+        let mic_lvl = global_mic_level();
+        let active_speak = st.orb_model_speaking || st.orb_user_speaking || st.mic_holding || mic_lvl > 0.08;
         let t = (st.orb_phase as f32) * 0.22;
-        let wave = t.sin() * 0.5 + 0.5; // 0..1 smooth pulse
+        let wave = ((t.sin() * 0.5 + 0.5) * 0.6 + (mic_lvl * 1.4).clamp(0.0, 1.0) * 0.65).clamp(0.0, 1.0);
 
         let halo_alpha_max: f32 = if active_speak {
             160.0 + 85.0 * wave
@@ -1606,6 +1904,25 @@ unsafe extern "system" fn orb_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         match msg {
             WM_TIMER if wparam.0 == ORB_PULSE_TIMER => {
                 st.orb_phase = st.orb_phase.wrapping_add(1);
+                if st.settings.auto_wake_on_speech && !st.live_on {
+                    if global_mic_level() >= 0.22 {
+                        st.wake_hits = st.wake_hits.saturating_add(1);
+                        if st.wake_hits >= 2 {
+                            st.wake_hits = 0;
+                            st.live_on = true;
+                            st.sync_live_button();
+                            st.enter_live_orb();
+                            st.show_caption("Auto-wake: Live listening...");
+                            let _ = st.cmd_tx.send(GuiCommand::ToggleLive {
+                                on: true,
+                                provider: None,
+                                speak: st.settings.speak_live,
+                            });
+                        }
+                    } else {
+                        st.wake_hits = 0;
+                    }
+                }
                 render_orb_layered(st);
                 LRESULT(0)
             }
@@ -1932,6 +2249,7 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
         }
         GuiEvent::Say(txt) => {
             st.last_reply = txt.clone();
+            st.show_caption(&format!("Victor: {txt}"));
             st.push_log(&format!("Victor: {txt}"));
         }
         GuiEvent::Error(e) => {
@@ -1991,7 +2309,9 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             };
             if tr.is_final == Some(false) {
                 st.set_status_only(&format!("{tag}: {}", tr.text));
+                st.show_caption(&format!("{tag}: {}", tr.text));
             } else {
+                st.show_caption(&format!("{tag}: {}", tr.text));
                 st.push_log(&format!("[live {tag}] {}", tr.text));
             }
         }
@@ -2129,6 +2449,45 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
         st.last_request = Some(text.clone());
         st.last_reply.clear();
         st.push_log(&format!("You: {text}"));
+
+        // Local memory & one-phrase routines (<1 ms, 0 AI tokens)
+        if let Some(action) = memory::handle_memory_command(&text, &mut st.memory) {
+            match action {
+                MemoryAction::Saved { alias, target } => {
+                    let _ = memory::save_memory(&st.memory_path, &st.memory);
+                    let msg = format!("Remembered '{alias}' -> {target}");
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                MemoryAction::Removed { alias } => {
+                    let _ = memory::save_memory(&st.memory_path, &st.memory);
+                    let msg = format!("Forgot '{alias}'");
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                MemoryAction::RunSteps { label, steps } => {
+                    let mut launcher = WinLauncher;
+                    for step in steps {
+                        match step {
+                            RoutineStep::OpenApp { name } => {
+                                let _ = launcher.open_target(&name);
+                            }
+                            RoutineStep::OpenUrl { url } => {
+                                let _ = launcher.open_target(&url);
+                            }
+                            RoutineStep::KeyChord { keys } => {
+                                send_key_chord_now(&keys);
+                            }
+                        }
+                    }
+                    let msg = format!("Ran routine '{label}' (0 API calls)");
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+            }
+            return;
+        }
+
         let mode = st.settings.parsed_mode();
         let _ = st.cmd_tx.send(GuiCommand::Submit {
             text,
@@ -2253,6 +2612,18 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         st.settings.confirmations =
                             SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
                     }
+                    if let Ok(c) = GetDlgItem(Some(hwnd), IDC_SET_STARTUP_CHK as i32) {
+                        let want = SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
+                        if want != st.settings.launch_at_startup {
+                            st.settings.launch_at_startup = want;
+                            let _ = set_startup_shortcut(want);
+                        }
+                    }
+                    if let Ok(c) = GetDlgItem(Some(hwnd), IDC_SET_WAKE_CHK as i32) {
+                        st.settings.auto_wake_on_speech =
+                            SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
+                    }
+                    st.show_orb();
                     st.settings.onboarded = true;
                     let _ = save_settings_to(&st.settings_path, &st.settings);
                     let _ = write_brain_toml_fields(&st.toml_path, &st.settings);
@@ -2295,6 +2666,16 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         let _ = SetWindowTextW(lbl, w!("Checking STT..."));
                     }
                     spawn_voice_install(st.hwnd_host.0 as isize, st.ev_tx.clone());
+                } else if id == IDC_SET_OLLAMA_BTN {
+                    if let Ok(lbl) = GetDlgItem(Some(hwnd), IDC_SET_KEYSTATUS as i32) {
+                        let _ = SetWindowTextW(lbl, w!("Checking Ollama..."));
+                    }
+                    spawn_ollama_check(st.hwnd_host.0 as isize, st.ev_tx.clone());
+                } else if id == IDC_SET_MEMORY_BTN {
+                    let _ = memory::save_memory(&st.memory_path, &st.memory);
+                    let wpath = HSTRING::from(st.memory_path.display().to_string());
+                    let _ = ShellExecuteW(None, w!("open"), w!("notepad.exe"), &wpath, None, SW_SHOW);
+                    st.push_log("opened ~/.freefall/memory.json in Notepad");
                 } else if id == IDC_HIST_REPLAY_BTN
                     && let Ok(lb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), IDC_HIST_LIST as i32)
                 {
