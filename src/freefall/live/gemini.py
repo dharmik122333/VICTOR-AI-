@@ -74,12 +74,14 @@ class GeminiLiveBackend:
         self.name = f"gemini-live:{self.model}"
         self._key = api_key
         self.base_url = base_url
+        voice_name = os.environ.get("FREEFALL_LIVE_VOICE", "Charon").strip() or "Charon"
         self.config = LiveSessionConfig(
             input_audio_transcription=True,
             silence_duration_ms=silence_ms,
             proactive_video=proactive_video,
             thinking_level=thinking_level,
             media_resolution=media_resolution,
+            voice_name=voice_name,
             max_reconnects=1_000_000,
         )
         self.session: GeminiLiveSession | None = None

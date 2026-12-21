@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -33,7 +34,17 @@ from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Victor, a powerful voice and screen assistant inspired by Doctor Doom — calm, deep, commanding, and supremely efficient — on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+_PERSONALITY_LINES: dict[str, str] = {
+    "doom": "inspired by Doctor Doom — calm, deep, commanding, and supremely efficient",
+    "professional": "professional, clear, and concise",
+    "friendly": "warm, upbeat, and approachable",
+    "calm": "calm, gentle, and reassuring",
+    "energetic": "energetic, crisp, and enthusiastic",
+    "concise": "ultra-concise and direct, using minimal words",
+}
+_STYLE_LINE = _PERSONALITY_LINES.get(os.environ.get("FREEFALL_VOICE_PERSONALITY", "doom").strip().lower(), _PERSONALITY_LINES["doom"])
+
+LIVE_PROMPT = f"""You are Victor, a powerful voice and screen assistant {_STYLE_LINE} — on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies crisp, composed, and regal in just a few words (e.g. "As you command.", "It is done.", "Opening WhatsApp."), and never read out coordinates.
 

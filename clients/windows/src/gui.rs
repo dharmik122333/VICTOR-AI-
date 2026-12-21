@@ -134,6 +134,177 @@ pub struct GuiSettings {
     pub launch_at_startup: bool,
     #[serde(default)]
     pub auto_wake_on_speech: bool,
+    #[serde(default = "default_app_name")]
+    pub app_name: String,
+    #[serde(default)]
+    pub custom_logo_path: Option<String>,
+    #[serde(default = "default_orb_theme")]
+    pub orb_theme: String,
+    #[serde(default = "default_orb_size")]
+    pub orb_size: i32,
+    #[serde(default = "default_orb_opacity")]
+    pub orb_opacity: u8,
+    #[serde(default)]
+    pub orb_x: Option<i32>,
+    #[serde(default)]
+    pub orb_y: Option<i32>,
+    #[serde(default = "default_true")]
+    pub memory_enabled: bool,
+    #[serde(default = "default_true")]
+    pub screen_awareness: bool,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
+    #[serde(default = "default_voice_personality")]
+    pub voice_personality: String,
+    #[serde(default = "default_voice_name")]
+    pub voice_name: String,
+    #[serde(default)]
+    pub api_base_url: String,
+}
+
+fn default_app_name() -> String {
+    "Victor".into()
+}
+fn default_orb_theme() -> String {
+    "doom".into()
+}
+fn default_orb_size() -> i32 {
+    96
+}
+fn default_orb_opacity() -> u8 {
+    92
+}
+fn default_voice_personality() -> String {
+    "doom".into()
+}
+fn default_voice_name() -> String {
+    "Charon".into()
+}
+
+pub const ORB_THEMES: &[(&str, (u8, u8, u8))] = &[
+    ("doom", (34, 197, 94)),     // #22c55e emerald
+    ("cyan", (34, 211, 238)),    // #22d3ee arc cyan
+    ("crimson", (239, 68, 68)),  // #ef4444 crimson
+    ("gold", (250, 204, 21)),    // #facc15 stark gold
+    ("violet", (167, 139, 250)), // #a78bfa neural violet
+];
+
+pub const VOICE_PERSONALITIES: &[&str] = &["doom", "professional", "friendly", "calm", "energetic", "concise"];
+pub const VOICE_NAMES: &[&str] = &["Charon", "Fenrir", "Orus", "Puck", "Aoede", "Kore"];
+
+pub fn theme_rgb(theme: &str) -> (u8, u8, u8) {
+    ORB_THEMES
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(theme.trim()))
+        .map_or((34, 197, 94), |(_, rgb)| *rgb)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrbMood {
+    Idle,
+    Listening,
+    Thinking,
+    Processing,
+    Speaking,
+    Executing,
+    Success,
+    Warning,
+    Error,
+    Paused,
+}
+
+impl OrbMood {
+    pub fn color_rgb(self, theme: &str) -> (f32, f32, f32) {
+        let (tr, tg, tb) = theme_rgb(theme);
+        match self {
+            OrbMood::Idle | OrbMood::Listening | OrbMood::Speaking | OrbMood::Executing => {
+                (tr as f32, tg as f32, tb as f32)
+            }
+            OrbMood::Thinking | OrbMood::Processing => (56.0, 189.0, 248.0), // cyan neural ring
+            OrbMood::Success => (74.0, 222.0, 128.0),                        // bright confirm green
+            OrbMood::Warning => (251.0, 191.0, 36.0),                        // amber
+            OrbMood::Error => (239.0, 68.0, 68.0),                           // red
+            OrbMood::Paused => (148.0, 163.0, 184.0),                        // muted slate
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OrbMood::Idle => "Idle",
+            OrbMood::Listening => "Listening",
+            OrbMood::Thinking => "Thinking",
+            OrbMood::Processing => "Processing",
+            OrbMood::Speaking => "Speaking",
+            OrbMood::Executing => "Executing",
+            OrbMood::Success => "Done",
+            OrbMood::Warning => "Warning",
+            OrbMood::Error => "Error",
+            OrbMood::Paused => "Paused",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiProfile {
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub live_provider: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub env_var: String,
+}
+
+pub fn profiles_path(home: &Path) -> PathBuf {
+    home.join(".freefall").join("api-profiles.json")
+}
+
+pub fn load_profiles_from(path: &Path) -> Vec<ApiProfile> {
+    if let Ok(raw) = fs::read_to_string(path)
+        && let Ok(list) = serde_json::from_str::<Vec<ApiProfile>>(&raw)
+        && !list.is_empty()
+    {
+        return list;
+    }
+    vec![
+        ApiProfile {
+            name: "Gemini Free".into(),
+            provider: "gemini:gemini-3.5-flash-lite".into(),
+            live_provider: "gemini-live:gemini-4-live".into(),
+            base_url: String::new(),
+            env_var: "GEMINI_API_KEY".into(),
+        },
+        ApiProfile {
+            name: "Ollama Local".into(),
+            provider: "ollama:qwen2.5vl:7b".into(),
+            live_provider: String::new(),
+            base_url: "http://127.0.0.1:11434".into(),
+            env_var: String::new(),
+        },
+    ]
+}
+
+pub fn save_profiles_to(path: &Path, profiles: &[ApiProfile]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create profiles dir: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| format!("write api-profiles.json: {e}"))
+}
+
+pub fn upsert_profile(profiles: &mut Vec<ApiProfile>, prof: ApiProfile) {
+    if let Some(existing) = profiles.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&prof.name)) {
+        *existing = prof;
+    } else {
+        profiles.push(prof);
+    }
+}
+
+pub fn delete_profile(profiles: &mut Vec<ApiProfile>, name: &str) -> bool {
+    let before = profiles.len();
+    profiles.retain(|p| !p.name.eq_ignore_ascii_case(name));
+    profiles.len() != before
 }
 
 fn default_true() -> bool {
@@ -183,6 +354,19 @@ impl Default for GuiSettings {
             onboarded: false,
             launch_at_startup: false,
             auto_wake_on_speech: false,
+            app_name: default_app_name(),
+            custom_logo_path: None,
+            orb_theme: default_orb_theme(),
+            orb_size: default_orb_size(),
+            orb_opacity: default_orb_opacity(),
+            orb_x: None,
+            orb_y: None,
+            memory_enabled: true,
+            screen_awareness: true,
+            excluded_apps: Vec::new(),
+            voice_personality: default_voice_personality(),
+            voice_name: default_voice_name(),
+            api_base_url: String::new(),
         }
     }
 }
@@ -483,6 +667,25 @@ mod tests {
         assert!(is_newer_version("0.3.0", "v0.4.0"));
         assert!(!is_newer_version("0.3.0", "v0.3.0"));
         assert!(!is_newer_version("0.3.0", "v0.2.9"));
+
+        let ppath = tmp.join("api-profiles.json");
+        let mut profs = load_profiles_from(&ppath);
+        assert!(profs.len() >= 2);
+        upsert_profile(
+            &mut profs,
+            ApiProfile {
+                name: "OpenRouter Free".into(),
+                provider: "openrouter:nvidia/nemotron-3.5-super-vl:free".into(),
+                live_provider: String::new(),
+                base_url: String::new(),
+                env_var: "OPENROUTER_API_KEY".into(),
+            },
+        );
+        save_profiles_to(&ppath, &profs).unwrap();
+        assert_eq!(load_profiles_from(&ppath).len(), profs.len());
+        assert!(delete_profile(&mut profs, "OpenRouter Free"));
+        assert_eq!(theme_rgb("doom"), (34, 197, 94));
+        assert_eq!(OrbMood::Error.color_rgb("doom"), (239.0, 68.0, 68.0));
 
         let hpath = tmp.join("history.json");
         let list = append_history_to(

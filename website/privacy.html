@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VICTOR AI — Privacy Policy</title>
+  <link rel="icon" type="image/png" href="assets/victor_logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="fx-bg" aria-hidden="true"></div>
+  <div class="fx-grid" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a href="index.html" class="brand">
+        <img src="assets/victor_logo.png" alt="Victor AI Logo" class="brand-logo" />
+        <span>VICTOR</span>
+        <span class="brand-tag">PRIVACY</span>
+      </a>
+      <nav class="nav-links">
+        <a href="index.html">Back to Download</a>
+        <a href="https://github.com/dharmik122333/VICTOR-AI-" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section style="border-top: 0; padding-top: 48px;">
+      <div class="wrap" style="max-width: 820px;">
+        <div class="sec-num">PRIVACY POLICY · VICTOR AI FOR WINDOWS</div>
+        <h1 style="font-size: 2.2rem; margin-bottom: 18px;">Your data stays on your PC.</h1>
+        <p class="lead" style="max-width: 100%; font-size: 15px;">
+          Victor AI is an open-source Windows desktop assistant maintained by Dharmik (<code>dharmik122333/VICTOR-AI-</code>). Victor does not run any author-hosted backend servers, advertising trackers, or hidden telemetry.
+        </p>
+
+        <div class="specs" style="grid-template-columns: 1fr; margin-top: 24px;">
+          <div class="spec-cell">
+            <div class="spec-k">1. Local Storage</div>
+            <div class="spec-d">Settings, API profiles, custom Orb logo path/theme, task history, and local memory/routines are saved locally under <code>%USERPROFILE%\.freefall\</code> and <code>%USERPROFILE%\.config\freefall\</code>. You can inspect or delete them anytime.</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">2. AI Provider Requests</div>
+            <div class="spec-d">When you submit a command or enable Live mode, screen frames, accessibility context, and audio are sent <strong>only</strong> to the AI provider you explicitly configured (for example Google Gemini, OpenRouter, OpenAI, Anthropic, or a 100% local Ollama instance on <code>127.0.0.1</code>).</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">3. Passwords &amp; Secrets</div>
+            <div class="spec-d">Victor excludes password fields from Windows UI Automation reads and keeps API keys strictly in your local Windows environment / config — never uploaded to the project author.</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">4. Updates &amp; Code Signing</div>
+            <div class="spec-d">Checking for updates sends a plain HTTPS GET request to GitHub (or your chosen update host) with no user or machine ID. Victor AI uses open-source release builds and is preparing code signing via the SignPath Foundation.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <div><strong>VICTOR AI</strong> — Open Source MIT License · <a href="index.html">Home</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/dharmik122333/VICTOR-AI-" target="_blank" rel="noopener">GitHub Repo</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

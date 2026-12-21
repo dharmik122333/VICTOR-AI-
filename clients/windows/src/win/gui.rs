@@ -59,11 +59,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::brain;
+use crate::features::{self, WindowAction};
 use crate::gui::{
-    ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, LIVE_PRESETS, PLANNER_PRESETS,
-    STT_PRESETS, api_key_env_for_provider, append_history_to, brain_config_path, gui_history_path,
-    gui_settings_path, home_dir, is_newer_version, load_history_from, load_settings_from, save_settings_to,
-    write_brain_toml_fields,
+    ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, LIVE_PRESETS, OrbMood,
+    PLANNER_PRESETS, STT_PRESETS, api_key_env_for_provider, append_history_to, brain_config_path,
+    gui_history_path, gui_settings_path, home_dir, is_newer_version, load_history_from, load_settings_from,
+    save_settings_to, write_brain_toml_fields,
 };
 use crate::memory::{self, MemoryAction, MemoryFile, RoutineStep};
 use crate::win;
@@ -144,6 +145,15 @@ const IDM_SETTINGS: usize = 2011;
 const IDM_STOP: usize = 2012;
 const IDM_QUIT: usize = 2013;
 const IDM_TOGGLE_BAR: usize = 2014;
+const IDM_CLIPBOARD_SUM: usize = 2015;
+const IDM_MEMORY: usize = 2016;
+const IDM_UPLOAD_LOGO: usize = 2017;
+const IDM_RESET_ORB: usize = 2018;
+const IDM_THEME_DOOM: usize = 2019;
+const IDM_THEME_CYAN: usize = 2020;
+const IDM_THEME_CRIMSON: usize = 2021;
+const IDM_THEME_GOLD: usize = 2022;
+const IDM_THEME_VIOLET: usize = 2023;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
@@ -199,6 +209,8 @@ struct AppUiState {
     orb_phase: u32,
     orb_user_speaking: bool,
     orb_model_speaking: bool,
+    orb_mood: OrbMood,
+    custom_logo_bgra: Option<Vec<u8>>,
     orb_drag: Option<(POINT, POINT)>,
     wake_hits: u32,
 
@@ -219,7 +231,12 @@ impl AppUiState {
             uFlags: NIF_TIP,
             ..Default::default()
         };
-        let tip = format!("Victor ({}) - {}", self.settings.mode, self.status_text);
+        let app = if self.settings.app_name.trim().is_empty() {
+            "Victor"
+        } else {
+            self.settings.app_name.trim()
+        };
+        let tip = format!("{app} ({}) - {}", self.settings.mode, self.status_text);
         copy_wide(&tip, &mut nid.szTip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -605,13 +622,15 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         apply_dark_chrome(hwnd_confirm);
         apply_dark_chrome(hwnd_settings);
 
+        let orb_x = settings.orb_x.unwrap_or((sw - ORB_SIZE) / 2);
+        let orb_y = settings.orb_y.unwrap_or(12);
         let hwnd_orb = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("FreefallLogoOrb"),
             w!("Victor Orb"),
             WS_POPUP,
-            (sw - ORB_SIZE) / 2,
-            12,
+            orb_x,
+            orb_y,
             ORB_SIZE,
             ORB_SIZE,
             None,
@@ -696,6 +715,10 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         );
 
         let history = load_history_from(&history_path);
+        let custom_logo_bgra = settings
+            .custom_logo_path
+            .as_deref()
+            .and_then(decode_logo_to_bgra64);
         let state = Box::new(AppUiState {
             settings: settings.clone(),
             settings_path,
@@ -725,6 +748,8 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             orb_phase: 0,
             orb_user_speaking: false,
             orb_model_speaking: false,
+            orb_mood: OrbMood::Idle,
+            custom_logo_bgra,
             orb_drag: None,
             wake_hits: 0,
             bg_brush,
@@ -1717,6 +1742,71 @@ unsafe fn load_or_create_victor_icon(hinst: windows::Win32::Foundation::HINSTANC
     }
 }
 
+fn decode_logo_to_bgra64(path: &str) -> Option<Vec<u8>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if path.trim().is_empty() || !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    let py = find_python_for_helper();
+    let script = r#"
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGBA")
+im.thumbnail((64, 64), Image.Resampling.LANCZOS)
+canvas = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+canvas.paste(im, ((64 - im.width) // 2, (64 - im.height) // 2), im)
+out = bytearray(64 * 64 * 4)
+i = 0
+for r, g, b, a in canvas.getdata():
+    out[i] = (b * a + 127) // 255
+    out[i+1] = (g * a + 127) // 255
+    out[i+2] = (r * a + 127) // 255
+    out[i+3] = a
+    i += 4
+sys.stdout.buffer.write(out)
+"#;
+    let out = std::process::Command::new(py)
+        .args(["-I", "-B", "-c", script, path])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if out.status.success() && out.stdout.len() == 64 * 64 * 4 {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+fn pick_custom_logo_file() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = "Add-Type -AssemblyName System.Windows.Forms; \
+              $d = New-Object System.Windows.Forms.OpenFileDialog; \
+              $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp'; \
+              if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn read_clipboard_text() -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(res) if res.status.success() => String::from_utf8_lossy(&res.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
 fn render_orb_layered(st: &AppUiState) {
     unsafe {
         let size = ORB_SIZE as usize;
@@ -1797,36 +1887,26 @@ fn render_orb_layered(st: &AppUiState) {
                 let mut out_r = 0.0f32;
                 let mut out_a = 0.0f32;
 
-                // Soft glowing outer emerald ring when Live/speaking
+                // Soft glowing outer mood-reactive ring (Living Orb 2.0)
                 if halo_alpha_max > 0.0 && dist >= disc_r - 2.0 && dist <= outer_r + 2.0 {
                     let ring_mid = (disc_r + outer_r) * 0.5;
                     let ring_w = ((outer_r - disc_r) * 0.5).max(1.2) + 1.4;
                     let fall = (1.0 - ((dist - ring_mid).abs() / ring_w)).clamp(0.0, 1.0);
                     let a = (halo_alpha_max * fall) / 255.0;
-                    // #22c55e bright emerald (model speaking) or #34d399 (listening/user)
-                    let (rr, gg, bb) = if st.orb_model_speaking {
-                        (74.0, 222.0, 128.0)
-                    } else {
-                        (34.0, 197.0, 94.0)
-                    };
+                    let (rr, gg, bb) = st.orb_mood.color_rgb(&st.settings.orb_theme);
                     out_r = rr * a;
                     out_g = gg * a;
                     out_b = bb * a;
                     out_a = a;
                 }
 
-                // Translucent obsidian circular badge backing with Doom emerald border
+                // Translucent obsidian circular badge backing with mood/theme border
                 if dist <= disc_r + 0.8 {
                     let cov = (disc_r + 0.8 - dist).clamp(0.0, 1.0);
-                    let badge_a = cov * 0.92;
+                    let badge_a = cov * ((st.settings.orb_opacity.clamp(40, 100) as f32) / 100.0);
+                    let (tr, tg, tb) = st.orb_mood.color_rgb(&st.settings.orb_theme);
                     let edge_border = if dist >= disc_r - 2.0 {
-                        if active_speak {
-                            (74.0, 222.0, 128.0)
-                        } else if st.live_on {
-                            (34.0, 197.0, 94.0)
-                        } else {
-                            (22.0, 163.0, 74.0)
-                        }
+                        (tr, tg, tb)
                     } else {
                         (5.0, 12.0, 8.0)
                     };
@@ -1837,8 +1917,9 @@ fn render_orb_layered(st: &AppUiState) {
                     out_a = badge_a + out_a * inv;
                 }
 
-                // Composite centered 64x64 transparent emblem (nearest/bilinear blend)
-                if LOGO_64_BGRA.len() == 64 * 64 * 4 {
+                // Composite centered 64x64 transparent emblem (custom uploaded or default)
+                let logo_bytes = st.custom_logo_bgra.as_deref().unwrap_or(LOGO_64_BGRA);
+                if logo_bytes.len() == 64 * 64 * 4 {
                     let lx = ((x as f32 + 0.5) - (cx - logo_half)) * (64.0 / logo_draw);
                     let ly = ((y as f32 + 0.5) - (cy - logo_half)) * (64.0 / logo_draw);
                     if (0.0..63.0).contains(&lx) && (0.0..63.0).contains(&ly) {
@@ -1847,7 +1928,7 @@ fn render_orb_layered(st: &AppUiState) {
                         let fx = lx - ix as f32;
                         let fy = ly - iy as f32;
                         let sample = |sx: usize, sy: usize, c: usize| -> f32 {
-                            LOGO_64_BGRA[(sy * 64 + sx) * 4 + c] as f32
+                            logo_bytes[(sy * 64 + sx) * 4 + c] as f32
                         };
                         let lerp4 = |c: usize| -> f32 {
                             let p00 = sample(ix, iy, c);
@@ -1978,7 +2059,13 @@ unsafe extern "system" fn orb_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     (cur.x - s.x).abs() > 5 || (cur.y - s.y).abs() > 5
                 });
                 let _ = ReleaseCapture();
-                if !dragged {
+                if dragged {
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rc);
+                    st.settings.orb_x = Some(rc.left);
+                    st.settings.orb_y = Some(rc.top);
+                    let _ = save_settings_to(&st.settings_path, &st.settings);
+                } else {
                     show_orb_menu(st.hwnd_host, hwnd, st);
                 }
                 LRESULT(0)
@@ -2160,6 +2247,72 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     IDM_STOP => {
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                     }
+                    IDM_CLIPBOARD_SUM => {
+                        let clip = read_clipboard_text();
+                        if clip.is_empty() {
+                            st.show_caption("Clipboard is empty");
+                        } else {
+                            let clipped: String = clip.chars().take(4000).collect();
+                            let prompt = format!("Summarize this clipboard text concisely in bullet points:\n\n{clipped}");
+                            st.orb_mood = OrbMood::Thinking;
+                            st.show_orb();
+                            st.show_caption("Summarizing clipboard...");
+                            let _ = st.cmd_tx.send(GuiCommand::Submit {
+                                text: prompt,
+                                mode: Mode::DryRun,
+                                private_app: st.settings.private_app.clone(),
+                            });
+                        }
+                    }
+                    IDM_MEMORY => {
+                        let _ = memory::save_memory(&st.memory_path, &st.memory);
+                        let wpath = HSTRING::from(st.memory_path.display().to_string());
+                        let _ = ShellExecuteW(None, w!("open"), w!("notepad.exe"), &wpath, None, SW_SHOW);
+                    }
+                    IDM_UPLOAD_LOGO => {
+                        if let Some(p) = pick_custom_logo_file()
+                            && let Some(bgra) = decode_logo_to_bgra64(&p)
+                        {
+                            st.settings.custom_logo_path = Some(p);
+                            st.custom_logo_bgra = Some(bgra);
+                            let _ = save_settings_to(&st.settings_path, &st.settings);
+                            st.show_orb();
+                            st.show_caption("Custom Orb logo saved!");
+                        }
+                    }
+                    IDM_RESET_ORB => {
+                        st.settings.custom_logo_path = None;
+                        st.settings.orb_theme = "doom".into();
+                        st.settings.orb_x = None;
+                        st.settings.orb_y = None;
+                        st.custom_logo_bgra = None;
+                        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+                        let _ = SetWindowPos(
+                            st.hwnd_orb,
+                            Some(HWND_TOPMOST),
+                            (sw - ORB_SIZE) / 2,
+                            12,
+                            ORB_SIZE,
+                            ORB_SIZE,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                        let _ = save_settings_to(&st.settings_path, &st.settings);
+                        st.show_orb();
+                        st.show_caption("Orb reset to default");
+                    }
+                    IDM_THEME_DOOM | IDM_THEME_CYAN | IDM_THEME_CRIMSON | IDM_THEME_GOLD | IDM_THEME_VIOLET => {
+                        st.settings.orb_theme = match id {
+                            IDM_THEME_CYAN => "cyan",
+                            IDM_THEME_CRIMSON => "crimson",
+                            IDM_THEME_GOLD => "gold",
+                            IDM_THEME_VIOLET => "violet",
+                            _ => "doom",
+                        }
+                        .into();
+                        let _ = save_settings_to(&st.settings_path, &st.settings);
+                        st.show_orb();
+                        st.show_caption(&format!("Orb theme: {}", st.settings.orb_theme));
+                    }
                     IDM_QUIT => {
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                         let _ = st.cmd_tx.send(GuiCommand::Quit);
@@ -2193,7 +2346,18 @@ unsafe fn show_orb_menu(host_hwnd: HWND, orb_hwnd: HWND, st: &AppUiState) {
             IDM_LIVE,
             w!("Live Voice && Vision"),
         );
-        let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Setup && History..."));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("API Settings && Setup..."));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_CLIPBOARD_SUM, w!("Clipboard AI: Summarize"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_MEMORY, w!("Memory && Routines..."));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, IDM_UPLOAD_LOGO, w!("Upload Custom Logo..."));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_DOOM, w!("Theme: Doom Emerald"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_CYAN, w!("Theme: Arc Cyan"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_CRIMSON, w!("Theme: Crimson"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_GOLD, w!("Theme: Gold"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_VIOLET, w!("Theme: Violet"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_RESET_ORB, w!("Reset Orb Default"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_STOP, w!("Stop Everything (Esc x2)"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Close Victor (Stop Brain)"));
@@ -2259,6 +2423,21 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             };
             st.sync_tray_tip();
             st.push_log(&format!("state: {}", st.status_text));
+            st.orb_mood = match l.label.as_str() {
+                "Paused" => OrbMood::Paused,
+                "Listening" => {
+                    if st.live_on {
+                        OrbMood::Listening
+                    } else {
+                        OrbMood::Idle
+                    }
+                }
+                s if s.contains("Think") || s.contains("Plan") => OrbMood::Thinking,
+                s if s.contains("Work") || s.contains("Process") => OrbMood::Processing,
+                s if s.contains("Run") || s.contains("Exec") || s.contains("Act") => OrbMood::Executing,
+                _ => st.orb_mood,
+            };
+            st.show_orb();
             if matches!(l.label.as_str(), "Listening" | "Paused") {
                 st.restore_after_drive();
             }
@@ -2269,6 +2448,9 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             st.push_log(&format!("Victor: {txt}"));
         }
         GuiEvent::Error(e) => {
+            st.orb_mood = OrbMood::Error;
+            st.show_orb();
+            st.show_caption(&format!("Error: {}", e.message));
             st.push_log(&format!("error [{}]: {}", e.code, e.message));
         }
         GuiEvent::Safety(s) => {
@@ -2278,6 +2460,13 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
         }
         GuiEvent::Task(t) => {
             st.push_log(&format!("task {}: {}", t.state, t.title));
+            st.orb_mood = match t.state.as_str() {
+                "done" => OrbMood::Success,
+                "failed" => OrbMood::Error,
+                "stopped" => OrbMood::Paused,
+                _ => OrbMood::Executing,
+            };
+            st.show_orb();
             if matches!(t.state.as_str(), "done" | "stopped" | "failed") {
                 st.restore_after_drive();
                 if let Some(req) = st.last_request.take() {
@@ -2296,12 +2485,21 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             }
         }
         GuiEvent::Confirm(p) => {
+            st.orb_mood = OrbMood::Warning;
+            st.show_orb();
             st.status_text = "Waiting for confirmation".into();
             st.sync_tray_tip();
             st.show_confirm(p);
         }
         GuiEvent::LiveState(ls) => {
             st.live_on = ls.on;
+            st.orb_mood = if ls.on {
+                OrbMood::Listening
+            } else if ls.error.is_some() {
+                OrbMood::Error
+            } else {
+                OrbMood::Idle
+            };
             st.sync_live_button();
             if ls.on {
                 st.enter_live_orb();
@@ -2467,11 +2665,15 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
         st.push_log(&format!("You: {text}"));
 
         // Local memory & one-phrase routines (<1 ms, 0 AI tokens)
-        if let Some(action) = memory::handle_memory_command(&text, &mut st.memory) {
+        if st.settings.memory_enabled
+            && let Some(action) = memory::handle_memory_command(&text, &mut st.memory)
+        {
             match action {
                 MemoryAction::Saved { alias, target } => {
                     let _ = memory::save_memory(&st.memory_path, &st.memory);
                     let msg = format!("Remembered '{alias}' -> {target}");
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
                     st.show_caption(&msg);
                     st.push_log(&msg);
                 }
@@ -2497,10 +2699,67 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
                         }
                     }
                     let msg = format!("Ran routine '{label}' (0 API calls)");
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
                     st.show_caption(&msg);
                     st.push_log(&msg);
                 }
             }
+            return;
+        }
+
+        // Smart Window Manager (instant local Win32)
+        if let Some(wa) = features::parse_window_manager(&text) {
+            match wa {
+                WindowAction::MinimizeAll => send_key_chord_now("win+d"),
+                WindowAction::SnapActive(chord) => send_key_chord_now(chord),
+            }
+            st.orb_mood = OrbMood::Success;
+            st.show_orb();
+            st.show_caption("Window arranged");
+            return;
+        }
+
+        // Smart File Search (local natural language discovery)
+        if let Some(fq) = features::parse_file_search(&text) {
+            let hits = features::search_files(&home_dir(), &fq, 5);
+            if hits.is_empty() {
+                st.show_caption("No matching files found");
+                st.push_log("file search: no matches in Desktop/Downloads/Documents");
+            } else {
+                for h in &hits {
+                    st.push_log(&format!("found: {} ({} bytes)", h.path.display(), h.size_bytes));
+                }
+                let first = hits[0].path.display().to_string();
+                st.show_caption(&format!("Found: {}", hits[0].path.file_name().unwrap_or_default().to_string_lossy()));
+                let mut launcher = WinLauncher;
+                if fq.latest_only {
+                    let _ = launcher.open_target(&first);
+                }
+            }
+            st.orb_mood = OrbMood::Success;
+            st.show_orb();
+            return;
+        }
+
+        // Clipboard AI (reads clipboard and sends focused prompt to AI brain)
+        if let Some(instr) = features::parse_clipboard_ai(&text) {
+            let clip = read_clipboard_text();
+            if clip.is_empty() {
+                st.show_caption("Clipboard is empty");
+                st.push_log("clipboard AI: clipboard is empty");
+                return;
+            }
+            let clipped: String = clip.chars().take(4000).collect();
+            let prompt = format!("{instr}\n\n{clipped}");
+            st.orb_mood = OrbMood::Thinking;
+            st.show_orb();
+            st.show_caption("Processing clipboard...");
+            let _ = st.cmd_tx.send(GuiCommand::Submit {
+                text: prompt,
+                mode: Mode::DryRun,
+                private_app: st.settings.private_app.clone(),
+            });
             return;
         }
 
@@ -2724,6 +2983,16 @@ fn connect_gui_client(
     overlay: &WinOverlayWindow,
 ) -> Result<(Client<WsTransport>, Option<brain::StartedBrain>, Monitor), String> {
     let exe = std::env::current_exe().unwrap_or_default();
+    if !settings.voice_name.trim().is_empty() {
+        unsafe {
+            std::env::set_var("FREEFALL_LIVE_VOICE", settings.voice_name.trim());
+        }
+    }
+    if !settings.voice_personality.trim().is_empty() {
+        unsafe {
+            std::env::set_var("FREEFALL_VOICE_PERSONALITY", settings.voice_personality.trim());
+        }
+    }
     let ensured = brain::ensure(brain_url, &exe, brain::START_WAIT)?;
     let monitor = Monitor::start()?;
     let mode = settings.parsed_mode();

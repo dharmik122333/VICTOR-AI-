@@ -23,6 +23,7 @@
 pub mod audio;
 pub mod background;
 pub mod brain;
+pub mod features;
 pub mod frame;
 pub mod gui;
 pub mod hooks;

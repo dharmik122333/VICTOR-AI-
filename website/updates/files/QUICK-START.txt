@@ -1,0 +1,20 @@
+VICTOR AI - Portable Windows x64 App (by Dharmik)
+=================================================
+
+No Python, Git, Rust, or Visual Studio installation needed!
+
+How to run:
+1. Extract the whole Victor-AI-Windows-x64 folder anywhere (Desktop, Downloads, C:\Victor).
+2. Double-click "Victor AI.exe" (zero console window).
+   Victor silently runs its bundled Python brain in the background.
+3. In Victor Setup (opens automatically on first launch):
+   - Click "Get Free Key" for a Google AI Studio key (or set Ollama for 100% local)
+   - Paste it into "API Key (optional)"
+   - Click "Save Settings" (and optionally "Pin Shortcut" for Desktop + Start Menu icons)
+4. Click "Live" to talk hands-free, or type a command and press Enter!
+   - Ctrl + Shift + Space toggles the Victor bar.
+   - Esc twice stops any running task immediately.
+
+Smart App Control note:
+If Windows 11 Smart App Control blocks an unsigned binary, use the MSI/signed host
+or check Windows Security -> App & browser control -> Smart App Control.
