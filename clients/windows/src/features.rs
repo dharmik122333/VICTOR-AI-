@@ -341,6 +341,238 @@ pub fn parse_fast_local(text: &str) -> Option<FastLocalAction> {
     None
 }
 
+/// Encode a search query component for URLs (`application/x-www-form-urlencoded`).
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for &b in input.trim().as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserAction {
+    OpenUrl(String),
+    KeyChord(&'static str),
+}
+
+/// Parse instant browser tab & YouTube/Google search shortcuts (0 LLM calls).
+pub fn parse_browser_action(text: &str) -> Option<BrowserAction> {
+    let trimmed = text.trim();
+    let s = strip_polite(trimmed);
+    match s.as_str() {
+        "close tab" | "close this tab" => return Some(BrowserAction::KeyChord("ctrl+w")),
+        "reopen closed tab" | "reopen tab" | "restore tab" => {
+            return Some(BrowserAction::KeyChord("ctrl+shift+t"));
+        }
+        "new incognito window" | "open incognito" | "incognito window" | "incognito" => {
+            return Some(BrowserAction::KeyChord("ctrl+shift+n"));
+        }
+        "new tab" | "open new tab" | "open a new tab" => return Some(BrowserAction::KeyChord("ctrl+t")),
+        _ => {}
+    }
+
+    if let Some(rest) = s.strip_prefix("open youtube ") {
+        let q = rest.trim();
+        if !q.is_empty() {
+            return Some(BrowserAction::OpenUrl(format!(
+                "https://www.youtube.com/results?search_query={}",
+                url_encode(q)
+            )));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("play ")
+        && let Some(q) = rest.strip_suffix(" on youtube")
+    {
+        let q = q.trim();
+        if !q.is_empty() {
+            return Some(BrowserAction::OpenUrl(format!(
+                "https://www.youtube.com/results?search_query={}",
+                url_encode(q)
+            )));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("search youtube for ") {
+        let q = rest.trim();
+        if !q.is_empty() {
+            return Some(BrowserAction::OpenUrl(format!(
+                "https://www.youtube.com/results?search_query={}",
+                url_encode(q)
+            )));
+        }
+    }
+    for prefix in ["search google for ", "google ", "search the web for ", "search web for "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let q = rest.trim();
+            if !q.is_empty() {
+                return Some(BrowserAction::OpenUrl(format!(
+                    "https://www.google.com/search?q={}",
+                    url_encode(q)
+                )));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimerAction {
+    SetTimer { label: String, secs: u64 },
+    SetReminder { label: String, secs: u64 },
+    CloseAppIn { app: String, secs: u64 },
+    CancelAll,
+}
+
+/// Format remaining seconds cleanly (`MM:SS` or `HH:MM:SS`).
+pub fn format_duration(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn parse_duration_secs(text: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut matched = false;
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].trim_matches(|c: char| !c.is_alphanumeric());
+        // Compact form: "30s", "10m", "2h", "5mins", "10sec"
+        let split_at = tok.find(|c: char| !c.is_ascii_digit()).unwrap_or(tok.len());
+        if split_at > 0 && split_at < tok.len() {
+            let num: u64 = tok[..split_at].parse().ok()?;
+            let unit = &tok[split_at..];
+            let mult = match unit {
+                "s" | "sec" | "secs" | "second" | "seconds" => 1,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            total = total.saturating_add(num.saturating_mul(mult));
+            matched = true;
+            i += 1;
+            continue;
+        }
+        // Spaced form: "10 minutes", "30 secs", "1 hour"
+        if let Ok(num) = tok.parse::<u64>()
+            && i + 1 < tokens.len()
+        {
+            let unit = tokens[i + 1].trim_matches(|c: char| !c.is_alphanumeric());
+            let mult = match unit {
+                "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
+                "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
+                "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600),
+                _ => None,
+            };
+            if let Some(m) = mult {
+                total = total.saturating_add(num.saturating_mul(m));
+                matched = true;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (matched && total > 0 && total <= 86_400 * 7).then_some(total)
+}
+
+/// Parse local voice/text timer, reminder, and scheduled app-close commands.
+pub fn parse_timer_command(text: &str) -> Option<TimerAction> {
+    let s = strip_polite(text);
+    if matches!(
+        s.as_str(),
+        "cancel timer" | "stop timer" | "cancel timers" | "clear timers" | "cancel reminders" | "stop all timers"
+    ) {
+        return Some(TimerAction::CancelAll);
+    }
+
+    if let Some(rest) = s.strip_prefix("close ")
+        && let Some((app_raw, dur_raw)) = rest.split_once(" in ")
+    {
+        let app = app_raw.trim().trim_end_matches(" app").trim();
+        if !app.is_empty()
+            && app.split_whitespace().count() <= 3
+            && let Some(secs) = parse_duration_secs(dur_raw)
+        {
+            return Some(TimerAction::CloseAppIn {
+                app: app.to_string(),
+                secs,
+            });
+        }
+    }
+
+    if let Some(rest) = s.strip_prefix("remind me to ")
+        && let Some((task, dur_raw)) = rest.rsplit_once(" in ")
+        && let Some(secs) = parse_duration_secs(dur_raw)
+    {
+        let label = task.trim();
+        if !label.is_empty() {
+            return Some(TimerAction::SetReminder {
+                label: label.to_string(),
+                secs,
+            });
+        }
+    }
+
+    if let Some(rest) = s.strip_prefix("remind me in ")
+        && let Some((dur_raw, task)) = rest.split_once(" to ")
+        && let Some(secs) = parse_duration_secs(dur_raw)
+    {
+        let label = task.trim();
+        if !label.is_empty() {
+            return Some(TimerAction::SetReminder {
+                label: label.to_string(),
+                secs,
+            });
+        }
+    }
+
+    let is_timer = s.contains("timer") || s.contains("alarm");
+    if is_timer
+        && let Some(secs) = parse_duration_secs(&s)
+    {
+        return Some(TimerAction::SetTimer {
+            label: "Timer".to_string(),
+            secs,
+        });
+    }
+
+    None
+}
+
+/// Detect local system telemetry questions answered with 0 API calls.
+pub fn is_telemetry_query(text: &str) -> bool {
+    let s = strip_polite(text).replace('\'', "");
+    matches!(
+        s.as_str(),
+        "hows my pc"
+            | "how is my pc"
+            | "pc status"
+            | "system status"
+            | "system info"
+            | "system telemetry"
+            | "cpu usage"
+            | "ram usage"
+            | "memory usage"
+            | "battery"
+            | "battery status"
+            | "check cpu"
+            | "check ram"
+            | "check battery"
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +625,68 @@ mod tests {
             Some(FastLocalAction::TypeText("Hello World!".into()))
         );
         assert_eq!(parse_fast_local("type a reply to Anna"), None);
+    }
+
+    #[test]
+    fn parses_browser_actions_and_url_encodes_queries() {
+        assert_eq!(parse_browser_action("close tab"), Some(BrowserAction::KeyChord("ctrl+w")));
+        assert_eq!(
+            parse_browser_action("reopen closed tab"),
+            Some(BrowserAction::KeyChord("ctrl+shift+t"))
+        );
+        assert_eq!(
+            parse_browser_action("new incognito window"),
+            Some(BrowserAction::KeyChord("ctrl+shift+n"))
+        );
+        assert_eq!(
+            parse_browser_action("open YouTube lofi beats"),
+            Some(BrowserAction::OpenUrl(
+                "https://www.youtube.com/results?search_query=lofi+beats".into()
+            ))
+        );
+        assert_eq!(
+            parse_browser_action("search Google for rust async"),
+            Some(BrowserAction::OpenUrl(
+                "https://www.google.com/search?q=rust+async".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn parses_timers_reminders_close_app_and_telemetry() {
+        assert_eq!(
+            parse_timer_command("set a 10 minute timer"),
+            Some(TimerAction::SetTimer {
+                label: "Timer".into(),
+                secs: 600
+            })
+        );
+        assert_eq!(
+            parse_timer_command("timer 30s"),
+            Some(TimerAction::SetTimer {
+                label: "Timer".into(),
+                secs: 30
+            })
+        );
+        assert_eq!(
+            parse_timer_command("remind me to drink water in 30 mins"),
+            Some(TimerAction::SetReminder {
+                label: "drink water".into(),
+                secs: 1800
+            })
+        );
+        assert_eq!(
+            parse_timer_command("close Chrome in 5 minutes"),
+            Some(TimerAction::CloseAppIn {
+                app: "chrome".into(),
+                secs: 300
+            })
+        );
+        assert_eq!(parse_timer_command("cancel timer"), Some(TimerAction::CancelAll));
+        assert_eq!(format_duration(65), "01:05");
+        assert_eq!(format_duration(3661), "01:01:01");
+        assert!(is_telemetry_query("how's my PC?"));
+        assert!(is_telemetry_query("battery status"));
+        assert!(!is_telemetry_query("open chrome"));
     }
 }

@@ -91,6 +91,9 @@ _SHORTCUT_PHRASES = {
         r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
     ),
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "close_tab": r"close\s+(?:this\s+|the\s+)?tab",
+    "reopen_tab": r"(?:reopen|restore)\s+(?:the\s+|last\s+|closed\s+)*tab",
+    "incognito": r"(?:open\s+|new\s+)?incognito(?:\s+window)?",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
@@ -141,7 +144,7 @@ _WIN_SYSTEM_KEYS: dict[str, tuple[str, ...]] = {
 # in Mail, cmd+f finds in the source, not on a page. They run locally only
 # when the app input goes to is a known browser; anywhere else (or when the
 # brain does not know the app) the phrase goes to the model. Undo is global.
-BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
+BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab", "close_tab", "reopen_tab", "incognito"})
 # Browser app names as the clients report them (macOS localizedName, the
 # Windows and Linux target's name), lowercased, without ".exe".
 _BROWSER_NAMES = frozenset(
@@ -190,12 +193,17 @@ def is_browser(app: str | None) -> bool:
 
 def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
     mac = resolve_platform(platform) == "macos"
+    mod = "cmd" if mac else "control"
     if name == "back":
         return ("cmd", "[") if mac else ("alt", "left")
     if name == "forward":
         return ("cmd", "]") if mac else ("alt", "right")
-    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
-    return ("cmd" if mac else "control", key)
+    if name == "reopen_tab":
+        return (mod, "shift", "t")
+    if name == "incognito":
+        return (mod, "shift", "n")
+    key = {"find": "f", "reload": "r", "new_tab": "t", "close_tab": "w", "undo": "z"}[name]
+    return (mod, key)
 
 
 _REPEAT = re.compile(

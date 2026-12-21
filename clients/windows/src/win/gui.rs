@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::brain;
-use crate::features::{self, FastLocalAction, WindowAction};
+use crate::features::{self, BrowserAction, FastLocalAction, TimerAction, WindowAction};
 use crate::gui::{
     ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, LIVE_PRESETS, OrbMood,
     PLANNER_PRESETS, STT_PRESETS, api_key_env_for_provider, append_history_to, brain_config_path,
@@ -81,6 +81,9 @@ const TRAY_UID: u32 = 1;
 const CONFIRM_TICK_TIMER: usize = 201;
 const ORB_PULSE_TIMER: usize = 202;
 const CAPTION_HIDE_TIMER: usize = 203;
+const ACTIVE_TIMER_TICK: usize = 204;
+const TELEMETRY_TIMER: usize = 205;
+const WM_DROPFILES_MSG: u32 = 0x0233;
 const ORB_SIZE: i32 = 96;
 const CAPTION_W: i32 = 420;
 const CAPTION_H: i32 = 34;
@@ -154,6 +157,11 @@ const IDM_THEME_CYAN: usize = 2020;
 const IDM_THEME_CRIMSON: usize = 2021;
 const IDM_THEME_GOLD: usize = 2022;
 const IDM_THEME_VIOLET: usize = 2023;
+const IDM_DROP_SUMMARIZE: usize = 2024;
+const IDM_DROP_EXPLAIN: usize = 2025;
+const IDM_DROP_EXTRACT: usize = 2026;
+const IDM_DROP_OPEN: usize = 2027;
+const IDM_DROP_COPY_PATH: usize = 2028;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
@@ -177,6 +185,201 @@ const CLR_ACCENT_RED: u32 = 0x002A_22A6; // #a6222a (Stop / Deny)
 const CLR_BORDER: u32 = 0x0026_331C; // #1c3326
 const CLR_TEXT_MAIN: u32 = 0x00EE_F4EA; // #eaf4ee
 const CLR_TEXT_MUTED: u32 = 0x009A_A88E; // #8ea89a
+
+#[derive(Clone)]
+enum ActiveTimerKind {
+    Timer,
+    Reminder,
+    CloseApp(String),
+}
+
+#[derive(Clone)]
+struct ActiveTimer {
+    label: String,
+    deadline: Instant,
+    kind: ActiveTimerKind,
+}
+
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[repr(C)]
+struct SystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawFileTime {
+    low: u32,
+    high: u32,
+}
+
+impl RawFileTime {
+    fn as_u64(self) -> u64 {
+        (u64::from(self.high) << 32) | u64::from(self.low)
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    fn GetSystemTimes(
+        lp_idle_time: *mut RawFileTime,
+        lp_kernel_time: *mut RawFileTime,
+        lp_user_time: *mut RawFileTime,
+    ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn DragAcceptFiles(hwnd: HWND, f_accept: i32);
+    fn DragQueryFileW(hdrop: usize, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+    fn DragFinish(hdrop: usize);
+}
+
+#[derive(Clone, Copy, Default)]
+struct TelemetrySnap {
+    cpu_pct: u32,
+    ram_pct: u32,
+    ram_used_gb: f64,
+    ram_total_gb: f64,
+    battery_pct: Option<u8>,
+    charging: bool,
+}
+
+fn sample_telemetry(prev_cpu: &mut Option<(u64, u64)>) -> TelemetrySnap {
+    let mut snap = TelemetrySnap::default();
+    unsafe {
+        let mut mem = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if GlobalMemoryStatusEx(&mut mem) != 0 {
+            snap.ram_pct = mem.dw_memory_load;
+            snap.ram_total_gb = mem.ull_total_phys as f64 / 1_073_741_824.0;
+            snap.ram_used_gb = mem.ull_total_phys.saturating_sub(mem.ull_avail_phys) as f64 / 1_073_741_824.0;
+        }
+        let mut pwr = SystemPowerStatus {
+            ac_line_status: 0,
+            battery_flag: 0,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        if GetSystemPowerStatus(&mut pwr) != 0 {
+            if pwr.battery_life_percent <= 100 {
+                snap.battery_pct = Some(pwr.battery_life_percent);
+            }
+            snap.charging = pwr.ac_line_status == 1;
+        }
+        let (mut idle, mut kernel, mut user) = (RawFileTime::default(), RawFileTime::default(), RawFileTime::default());
+        if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
+            let i = idle.as_u64();
+            let t = kernel.as_u64().saturating_add(user.as_u64());
+            if let Some((pi, pt)) = *prev_cpu {
+                let dt = t.saturating_sub(pt);
+                let di = i.saturating_sub(pi);
+                if let Some(pct) = dt.saturating_sub(di).saturating_mul(100).checked_div(dt) {
+                    snap.cpu_pct = pct.min(100) as u32;
+                }
+            }
+            *prev_cpu = Some((i, t));
+        }
+    }
+    snap
+}
+
+fn format_telemetry(s: TelemetrySnap) -> String {
+    let bat = match s.battery_pct {
+        Some(b) if s.charging => format!(" · Battery {b}% (charging)"),
+        Some(b) => format!(" · Battery {b}%"),
+        None => String::new(),
+    };
+    format!(
+        "CPU {}% · RAM {}% ({:.1}/{:.1} GB){bat}",
+        s.cpu_pct, s.ram_pct, s.ram_used_gb, s.ram_total_gb
+    )
+}
+
+fn close_app_now(app: &str) {
+    use std::os::windows::process::CommandExt;
+    let clean = app.trim().trim_end_matches(".exe");
+    if clean.is_empty() {
+        return;
+    }
+    let exe = match clean.to_ascii_lowercase().as_str() {
+        "edge" | "microsoft edge" => "msedge.exe".to_string(),
+        "google chrome" => "chrome.exe".to_string(),
+        "vs code" | "vscode" => "Code.exe".to_string(),
+        _ => format!("{clean}.exe"),
+    };
+    let _ = std::process::Command::new("taskkill")
+        .args(["/IM", &exe, "/F"])
+        .creation_flags(0x0800_0000)
+        .spawn();
+}
+
+fn read_dropped_file_preview(path: &std::path::Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "txt" | "md" | "py" | "rs" | "js" | "ts" | "tsx" | "jsx" | "json" | "toml" | "yaml" | "yml" | "html" | "css" | "csv" | "log" | "xml"
+    ) && let Ok(bytes) = std::fs::read(path)
+    {
+        return String::from_utf8_lossy(&bytes).chars().take(4000).collect();
+    }
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    format!("[Binary/media file: {} ({size} bytes)]", path.display())
+}
+
+unsafe fn show_dropped_file_menu(host_hwnd: HWND, orb_hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DROP_SUMMARIZE, w!("Summarize Dropped File"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DROP_EXPLAIN, w!("Explain Code / Content"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DROP_EXTRACT, w!("Extract Key Points"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DROP_OPEN, w!("Open File"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DROP_COPY_PATH, w!("Copy File Path"));
+
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(orb_hwnd, &mut rc);
+        let _ = SetForegroundWindow(host_hwnd);
+        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, rc.left, rc.bottom + 4, None, host_hwnd, None);
+        let _ = DestroyMenu(menu);
+    }
+}
 
 struct AppUiState {
     settings: GuiSettings,
@@ -213,6 +416,13 @@ struct AppUiState {
     custom_logo_bgra: Option<Vec<u8>>,
     orb_drag: Option<(POINT, POINT)>,
     wake_hits: u32,
+    timers: Vec<ActiveTimer>,
+    prev_cpu: Option<(u64, u64)>,
+    high_cpu_hits: u32,
+    last_nudge_cpu: Option<Instant>,
+    last_nudge_ram: Option<Instant>,
+    last_nudge_bat: Option<Instant>,
+    last_dropped_file: Option<PathBuf>,
 
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -752,6 +962,13 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             custom_logo_bgra,
             orb_drag: None,
             wake_hits: 0,
+            timers: Vec::new(),
+            prev_cpu: None,
+            high_cpu_hits: 0,
+            last_nudge_cpu: None,
+            last_nudge_ram: None,
+            last_nudge_bat: None,
+            last_dropped_file: None,
             bg_brush,
             input_brush,
             font_ui,
@@ -794,6 +1011,9 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             .map_err(|e| format!("session worker: {e}"))?;
 
         let ui = &*(raw_ptr as *const AppUiState);
+        DragAcceptFiles(hwnd_orb, 1);
+        let _ = SetTimer(Some(hwnd_host), ACTIVE_TIMER_TICK, 1000, None);
+        let _ = SetTimer(Some(hwnd_host), TELEMETRY_TIMER, 15_000, None);
         ui.sync_key_status();
         ui.show_orb();
         ui.show_command_box();
@@ -2041,6 +2261,24 @@ unsafe extern "system" fn orb_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         let st = &mut *ptr;
         match msg {
+            WM_DROPFILES_MSG => {
+                let hdrop = wparam.0;
+                let mut buf = [0u16; 1024];
+                let len = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32);
+                DragFinish(hdrop);
+                if len > 0 {
+                    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+                    let path = PathBuf::from(path_str);
+                    st.last_dropped_file = Some(path.clone());
+                    st.orb_mood = OrbMood::Processing;
+                    st.show_orb();
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    st.show_caption(&format!("Dropped: {name}"));
+                    st.push_log(&format!("dropped file: {}", path.display()));
+                    show_dropped_file_menu(st.hwnd_host, hwnd);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == ORB_PULSE_TIMER => {
                 st.orb_phase = st.orb_phase.wrapping_add(1);
                 if st.settings.auto_wake_on_speech && !st.live_on {
@@ -2219,6 +2457,81 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == ACTIVE_TIMER_TICK => {
+                if !st.timers.is_empty() {
+                    let now = Instant::now();
+                    let mut done = Vec::new();
+                    st.timers.retain(|t| {
+                        if now >= t.deadline {
+                            done.push(t.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for t in done {
+                        let msg = match t.kind {
+                            ActiveTimerKind::Timer => format!("Timer done: {}", t.label),
+                            ActiveTimerKind::Reminder => format!("Reminder: {}", t.label),
+                            ActiveTimerKind::CloseApp(app) => {
+                                close_app_now(&app);
+                                format!("Closed {app} (scheduled)")
+                            }
+                        };
+                        st.orb_mood = OrbMood::Success;
+                        st.show_orb();
+                        st.show_caption(&msg);
+                        st.push_log(&msg);
+                    }
+                    if let Some(next) = st.timers.iter().min_by_key(|t| t.deadline) {
+                        let rem = next.deadline.saturating_duration_since(now).as_secs();
+                        let label = format!("{} · {}", next.label, features::format_duration(rem));
+                        st.show_caption(&label);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TELEMETRY_TIMER => {
+                let snap = sample_telemetry(&mut st.prev_cpu);
+                let now = Instant::now();
+                let cooldown = Duration::from_secs(300);
+                if snap.cpu_pct >= 90 {
+                    st.high_cpu_hits = st.high_cpu_hits.saturating_add(1);
+                    if st.high_cpu_hits >= 2
+                        && st.last_nudge_cpu.is_none_or(|t| now.duration_since(t) >= cooldown)
+                    {
+                        st.last_nudge_cpu = Some(now);
+                        st.orb_mood = OrbMood::Warning;
+                        st.show_orb();
+                        let msg = format!("Heads up: CPU at {}%", snap.cpu_pct);
+                        st.show_caption(&msg);
+                        st.push_log(&msg);
+                    }
+                } else {
+                    st.high_cpu_hits = 0;
+                }
+                if snap.ram_pct >= 90 && st.last_nudge_ram.is_none_or(|t| now.duration_since(t) >= cooldown) {
+                    st.last_nudge_ram = Some(now);
+                    st.orb_mood = OrbMood::Warning;
+                    st.show_orb();
+                    let msg = format!("Heads up: RAM at {}%", snap.ram_pct);
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                if let Some(bat) = snap.battery_pct
+                    && !snap.charging
+                    && bat <= 15
+                    && st.last_nudge_bat.is_none_or(|t| now.duration_since(t) >= cooldown)
+                {
+                    st.last_nudge_bat = Some(now);
+                    st.orb_mood = OrbMood::Warning;
+                    st.show_orb();
+                    let msg = format!("Low battery: {bat}% remaining");
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                LRESULT(0)
+            }
             WM_APP_WORKER_EVENT => {
                 while let Ok(ev) = st.ev_rx.try_recv() {
                     handle_gui_event(st, ev);
@@ -2354,6 +2667,42 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         let _ = save_settings_to(&st.settings_path, &st.settings);
                         st.show_orb();
                         st.show_caption(&format!("Orb theme: {}", st.settings.orb_theme));
+                    }
+                    IDM_DROP_SUMMARIZE | IDM_DROP_EXPLAIN | IDM_DROP_EXTRACT => {
+                        if let Some(path) = st.last_dropped_file.clone() {
+                            let instr = match id {
+                                IDM_DROP_EXPLAIN => "Explain this file/code clearly and concisely:",
+                                IDM_DROP_EXTRACT => "Extract the key text/facts as bullet points from this file:",
+                                _ => "Summarize this file concisely in bullet points:",
+                            };
+                            let preview = read_dropped_file_preview(&path);
+                            let prompt = format!("{instr}\nFile: {}\n\n{preview}", path.display());
+                            st.orb_mood = OrbMood::Thinking;
+                            st.show_orb();
+                            st.show_caption("Analyzing dropped file...");
+                            let _ = st.cmd_tx.send(GuiCommand::Submit {
+                                text: prompt,
+                                mode: Mode::DryRun,
+                                private_app: st.settings.private_app.clone(),
+                            });
+                        }
+                    }
+                    IDM_DROP_OPEN => {
+                        if let Some(path) = st.last_dropped_file.clone() {
+                            let mut launcher = WinLauncher;
+                            let _ = launcher.open_target(&path.display().to_string());
+                        }
+                    }
+                    IDM_DROP_COPY_PATH => {
+                        if let Some(path) = st.last_dropped_file.clone() {
+                            use std::os::windows::process::CommandExt;
+                            let text = path.display().to_string();
+                            let _ = std::process::Command::new("powershell")
+                                .args(["-NoProfile", "-Command", &format!("Set-Clipboard -Value '{}'", text.replace('\'', "''"))])
+                                .creation_flags(0x0800_0000)
+                                .spawn();
+                            st.show_caption("Copied file path");
+                        }
                     }
                     IDM_QUIT => {
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
@@ -2750,12 +3099,107 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
             return;
         }
 
+        // Local Voice Macros & Timer / Reminder / Scheduled Close Engine (0 API calls)
+        if let Some(ta) = features::parse_timer_command(&text) {
+            match ta {
+                TimerAction::SetTimer { label, secs } => {
+                    st.timers.push(ActiveTimer {
+                        label: label.clone(),
+                        deadline: Instant::now() + Duration::from_secs(secs),
+                        kind: ActiveTimerKind::Timer,
+                    });
+                    let msg = format!("{label} set for {}", features::format_duration(secs));
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                TimerAction::SetReminder { label, secs } => {
+                    st.timers.push(ActiveTimer {
+                        label: label.clone(),
+                        deadline: Instant::now() + Duration::from_secs(secs),
+                        kind: ActiveTimerKind::Reminder,
+                    });
+                    let msg = format!("Reminder in {}: {label}", features::format_duration(secs));
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                TimerAction::CloseAppIn { app, secs } => {
+                    st.timers.push(ActiveTimer {
+                        label: format!("Close {app}"),
+                        deadline: Instant::now() + Duration::from_secs(secs),
+                        kind: ActiveTimerKind::CloseApp(app.clone()),
+                    });
+                    let msg = format!("Will close {app} in {}", features::format_duration(secs));
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                TimerAction::CancelAll => {
+                    let count = st.timers.len();
+                    st.timers.clear();
+                    let msg = if count == 0 {
+                        "No active timers".into()
+                    } else {
+                        format!("Cancelled {count} timer(s)")
+                    };
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+            }
+            return;
+        }
+
+        // Live System Telemetry (0 API calls)
+        if features::is_telemetry_query(&text) {
+            let snap = sample_telemetry(&mut st.prev_cpu);
+            let msg = format_telemetry(snap);
+            st.orb_mood = if snap.cpu_pct >= 90 || snap.ram_pct >= 90 {
+                OrbMood::Warning
+            } else {
+                OrbMood::Success
+            };
+            st.show_orb();
+            st.show_caption(&msg);
+            st.push_log(&msg);
+            return;
+        }
+
+        // Browser Tab & YouTube/Google Control (0 API calls)
+        if let Some(ba) = features::parse_browser_action(&text) {
+            match ba {
+                BrowserAction::OpenUrl(url) => {
+                    let mut launcher = WinLauncher;
+                    let _ = launcher.open_target(&url);
+                    st.show_caption("Opening search...");
+                    st.push_log(&format!("browser open: {url}"));
+                }
+                BrowserAction::KeyChord(chord) => {
+                    let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                    std::thread::sleep(Duration::from_millis(90));
+                    send_key_chord_now(chord);
+                    let _ = ShowWindow(st.hwnd_cmd, SW_SHOWNA);
+                    st.show_caption(&format!("Browser: {chord}"));
+                    st.push_log(&format!("browser chord: {chord}"));
+                }
+            }
+            st.orb_mood = OrbMood::Success;
+            st.show_orb();
+            return;
+        }
+
         // Smart Window Manager (instant local Win32)
         if let Some(wa) = features::parse_window_manager(&text) {
+            let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+            std::thread::sleep(Duration::from_millis(90));
             match wa {
                 WindowAction::MinimizeAll => send_key_chord_now("win+d"),
                 WindowAction::SnapActive(chord) => send_key_chord_now(chord),
             }
+            let _ = ShowWindow(st.hwnd_cmd, SW_SHOWNA);
             st.orb_mood = OrbMood::Success;
             st.show_orb();
             st.show_caption("Window arranged");
