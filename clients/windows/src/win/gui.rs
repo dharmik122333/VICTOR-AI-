@@ -59,14 +59,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::brain;
-use crate::features::{self, BrowserAction, FastLocalAction, TimerAction, WindowAction};
+use crate::clip_sync::{self, ClipSyncConfig};
+use crate::defense;
+use crate::doc_index::{self, DocIndex};
+use crate::features::{self, BrowserAction, DocSearchCmd, FastLocalAction, TimerAction, WindowAction};
 use crate::gui::{
     ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, LIVE_PRESETS, OrbMood,
     PLANNER_PRESETS, STT_PRESETS, api_key_env_for_provider, append_history_to, brain_config_path,
     gui_history_path, gui_settings_path, home_dir, is_newer_version, load_history_from, load_settings_from,
     save_settings_to, write_brain_toml_fields,
 };
+use crate::habits::{self, HabitsFile};
+use crate::macros::{self, MacroCommand, MacroStore};
 use crate::memory::{self, MemoryAction, MemoryFile, RoutineStep};
+use crate::voice_gate::{self, VoiceGate};
 use crate::win;
 use crate::win::audio::{WinAudio, global_mic_level};
 use crate::win::launcher::WinLauncher;
@@ -381,6 +387,71 @@ unsafe fn show_dropped_file_menu(host_hwnd: HWND, orb_hwnd: HWND) {
     }
 }
 
+fn apply_window_action_win32(hwnd: HWND, wa: &WindowAction) {
+    unsafe {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+        match wa {
+            WindowAction::Center => {
+                let w = (sw * 7) / 10;
+                let h = (sh * 7) / 10;
+                let _ = SetWindowPos(hwnd, None, (sw - w) / 2, (sh - h) / 2, w, h, SWP_NOZORDER);
+            }
+            WindowAction::SplitLeft70 => {
+                let w = (sw * 7) / 10;
+                let _ = SetWindowPos(hwnd, None, 0, 0, w, sh - 40, SWP_NOZORDER);
+            }
+            WindowAction::SplitRight30 => {
+                let x = (sw * 7) / 10;
+                let _ = SetWindowPos(hwnd, None, x, 0, sw - x, sh - 40, SWP_NOZORDER);
+            }
+            WindowAction::Maximize => {
+                let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE);
+            }
+            WindowAction::NextMonitor => {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let target_x = if rc.left < sw { rc.left + sw } else { (rc.left - sw).max(0) };
+                let _ = SetWindowPos(hwnd, None, target_x, rc.top.max(0), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn startup_folder_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(home_dir)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup")
+}
+
+fn send_clip_udp(cfg: &ClipSyncConfig, text: &str) -> Result<(), String> {
+    if !cfg.enabled {
+        return Err("clipboard sync is disabled".into());
+    }
+    let addr: std::net::SocketAddr = cfg
+        .peer_addr
+        .parse()
+        .map_err(|_| "invalid peer_addr in clip_sync.json (use IP:PORT)".to_string())?;
+    if !clip_sync::is_lan_ip(addr.ip()) {
+        return Err("refused non-LAN peer address".into());
+    }
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let payload = format!("VICTOR_CLIP:{}:{}", cfg.pair_key, text);
+    let bytes = payload.as_bytes();
+    let capped = &bytes[..bytes.len().min(60_000)];
+    sock.send_to(capped, addr).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 struct AppUiState {
     settings: GuiSettings,
     settings_path: PathBuf,
@@ -424,6 +495,20 @@ struct AppUiState {
     last_nudge_ram: Option<Instant>,
     last_nudge_bat: Option<Instant>,
     last_dropped_file: Option<PathBuf>,
+    voice_gate: VoiceGate,
+    voiceprint_path: PathBuf,
+    habits: HabitsFile,
+    habits_path: PathBuf,
+    suggested_app: Option<(String, Instant)>,
+    doc_index: DocIndex,
+    doc_index_path: PathBuf,
+    macros: MacroStore,
+    macros_path: PathBuf,
+    recording_macro: Option<(String, Vec<String>)>,
+    clip_sync: ClipSyncConfig,
+    clip_sync_path: PathBuf,
+    layouts_path: PathBuf,
+    startup_baseline_path: PathBuf,
 
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -942,6 +1027,21 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             .custom_logo_path
             .as_deref()
             .and_then(decode_logo_to_bgra64);
+        let home = home_dir();
+        let voiceprint_path = voice_gate::voiceprint_path(&home);
+        let mut vp = voice_gate::load_voice_profile(&voiceprint_path);
+        vp.enabled = settings.main_voice_only;
+        let habits_path = habits::habits_path(&home);
+        let doc_index_path = doc_index::index_path(&home);
+        let macros_path = macros::macros_path(&home);
+        let clip_sync_path = clip_sync::clip_sync_path(&home);
+        let layouts_path = home.join(".freefall").join("layouts.json");
+        let startup_baseline_path = defense::startup_baseline_path(&home);
+        if defense::load_baseline(&startup_baseline_path).is_none() {
+            let cur = defense::list_startup_items(&startup_folder_path());
+            let _ = defense::save_baseline(&startup_baseline_path, &cur);
+        }
+
         let state = Box::new(AppUiState {
             settings: settings.clone(),
             settings_path,
@@ -983,6 +1083,20 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             last_nudge_ram: None,
             last_nudge_bat: None,
             last_dropped_file: None,
+            voice_gate: VoiceGate::new(vp),
+            voiceprint_path,
+            habits: habits::load_habits(&habits_path),
+            habits_path,
+            suggested_app: None,
+            doc_index: doc_index::load_index(&doc_index_path),
+            doc_index_path,
+            macros: macros::load_macros(&macros_path),
+            macros_path,
+            recording_macro: None,
+            clip_sync: clip_sync::load_clip_sync(&clip_sync_path),
+            clip_sync_path,
+            layouts_path,
+            startup_baseline_path,
             bg_brush,
             input_brush,
             font_ui,
@@ -2296,7 +2410,7 @@ unsafe extern "system" fn orb_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_TIMER if wparam.0 == ORB_PULSE_TIMER => {
                 st.orb_phase = st.orb_phase.wrapping_add(1);
                 if st.settings.auto_wake_on_speech && !st.live_on {
-                    if global_mic_level() >= 0.22 {
+                    if st.voice_gate.accept(global_mic_level()) {
                         st.wake_hits = st.wake_hits.saturating_add(1);
                         if st.wake_hits >= 2 {
                             st.wake_hits = 0;
@@ -3113,6 +3227,222 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
             return;
         }
 
+        // Predictive App Launch confirmation ("yes" / "open it" within 25 s)
+        let norm_low = text.trim().to_ascii_lowercase();
+        if matches!(norm_low.as_str(), "yes" | "open it" | "yes open it" | "do it")
+            && let Some((app, at)) = st.suggested_app.take()
+            && at.elapsed() <= Duration::from_secs(25)
+        {
+            let mut launcher = WinLauncher;
+            let _ = launcher.open_target(&app);
+            st.orb_mood = OrbMood::Success;
+            st.show_orb();
+            st.show_caption(&format!("Opened {app}"));
+            st.push_log(&format!("predictive launch: {app}"));
+            return;
+        }
+
+        // Voice-Activated Macro Recording & Replay (0 API calls)
+        if let Some(mc) = macros::parse_macro_command(&text) {
+            match mc {
+                MacroCommand::StartRecording(name) => {
+                    st.recording_macro = Some((name.clone(), Vec::new()));
+                    st.orb_mood = OrbMood::Listening;
+                    st.show_orb();
+                    let msg = format!("Recording macro '{name}'...");
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                MacroCommand::StopRecording => {
+                    if let Some((name, steps)) = st.recording_macro.take() {
+                        let count = steps.len();
+                        st.macros.macros.insert(name.clone(), steps);
+                        let _ = macros::save_macros(&st.macros_path, &st.macros);
+                        let msg = format!("Saved macro '{name}' ({count} steps)");
+                        st.orb_mood = OrbMood::Success;
+                        st.show_orb();
+                        st.show_caption(&msg);
+                        st.push_log(&msg);
+                    } else {
+                        st.show_caption("No macro recording active");
+                    }
+                }
+                MacroCommand::Run(name) => {
+                    if let Some(steps) = st.macros.macros.get(&name).cloned() {
+                        let mut launcher = WinLauncher;
+                        for step in &steps {
+                            if let Some(FastLocalAction::Open(target)) = features::parse_fast_local(step) {
+                                let _ = launcher.open_target(&target);
+                            } else if let Some(BrowserAction::OpenUrl(url)) = features::parse_browser_action(step) {
+                                let _ = launcher.open_target(&url);
+                            } else {
+                                let _ = st.cmd_tx.send(GuiCommand::Submit {
+                                    text: step.clone(),
+                                    mode: st.settings.parsed_mode(),
+                                    private_app: st.settings.private_app.clone(),
+                                });
+                            }
+                        }
+                        let msg = format!("Ran macro '{name}' ({} steps)", steps.len());
+                        st.orb_mood = OrbMood::Success;
+                        st.show_orb();
+                        st.show_caption(&msg);
+                        st.push_log(&msg);
+                    } else {
+                        st.show_caption(&format!("Macro '{name}' not found"));
+                    }
+                }
+                MacroCommand::Delete(name) => {
+                    if st.macros.macros.remove(&name).is_some() {
+                        let _ = macros::save_macros(&st.macros_path, &st.macros);
+                        st.show_caption(&format!("Deleted macro '{name}'"));
+                    } else {
+                        st.show_caption(&format!("Macro '{name}' not found"));
+                    }
+                }
+                MacroCommand::List => {
+                    if st.macros.macros.is_empty() {
+                        st.push_log("macros: none saved yet");
+                        st.show_caption("No macros saved");
+                    } else {
+                        let names: Vec<String> = st.macros.macros.keys().cloned().collect();
+                        let msg = format!("Macros: {}", names.join(", "));
+                        st.push_log(&msg);
+                        st.show_caption(&msg);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some((_, ref mut steps)) = st.recording_macro
+            && !norm_low.contains("password")
+            && !norm_low.contains("secret")
+        {
+            steps.push(text.clone());
+        }
+
+        // Main-Voice Isolation controls
+        if matches!(norm_low.as_str(), "enable main voice only" | "main voice on" | "speaker lock on") {
+            st.settings.main_voice_only = true;
+            st.voice_gate.profile.enabled = true;
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            let _ = voice_gate::save_voice_profile(&st.voiceprint_path, &st.voice_gate.profile);
+            st.show_caption("Main-voice gate ON");
+            return;
+        }
+        if matches!(norm_low.as_str(), "disable main voice only" | "main voice off" | "speaker lock off") {
+            st.settings.main_voice_only = false;
+            st.voice_gate.profile.enabled = false;
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            let _ = voice_gate::save_voice_profile(&st.voiceprint_path, &st.voice_gate.profile);
+            st.show_caption("Main-voice gate OFF");
+            return;
+        }
+        if matches!(norm_low.as_str(), "calibrate my voice" | "calibrate voice") {
+            let lvl = global_mic_level().max(0.28);
+            st.voice_gate.calibrate(lvl);
+            let _ = voice_gate::save_voice_profile(&st.voiceprint_path, &st.voice_gate.profile);
+            let msg = format!("Voice calibrated (min RMS {:.2})", st.voice_gate.profile.min_rms);
+            st.orb_mood = OrbMood::Success;
+            st.show_orb();
+            st.show_caption(&msg);
+            st.push_log(&msg);
+            return;
+        }
+
+        // Autonomous System Defense scan (0 API calls)
+        if matches!(norm_low.as_str(), "scan system" | "defense status" | "check startup" | "system defense") {
+            let cur = defense::list_startup_items(&startup_folder_path());
+            let base = defense::load_baseline(&st.startup_baseline_path).unwrap_or_else(|| cur.clone());
+            let added = defense::diff_startup(&base, &cur);
+            let snap = sample_telemetry(&mut st.prev_cpu);
+            let msg = if added.is_empty() {
+                format!("Defense OK · {} · 0 new startup items", format_telemetry(snap))
+            } else {
+                format!("Alert: {} new startup item(s): {}", added.len(), added.join(", "))
+            };
+            st.orb_mood = if added.is_empty() { OrbMood::Success } else { OrbMood::Warning };
+            st.show_orb();
+            st.show_caption(&msg);
+            st.push_log(&msg);
+            return;
+        }
+
+        // Cross-device LAN Clipboard Sync (0 API calls, skips password managers)
+        if matches!(norm_low.as_str(), "enable clipboard sync" | "clipboard sync on") {
+            st.clip_sync.enabled = true;
+            let _ = clip_sync::save_clip_sync(&st.clip_sync_path, &st.clip_sync);
+            st.show_caption("Clipboard sync ON (LAN-only)");
+            return;
+        }
+        if matches!(norm_low.as_str(), "disable clipboard sync" | "clipboard sync off") {
+            st.clip_sync.enabled = false;
+            let _ = clip_sync::save_clip_sync(&st.clip_sync_path, &st.clip_sync);
+            st.show_caption("Clipboard sync OFF");
+            return;
+        }
+        if matches!(norm_low.as_str(), "send clipboard" | "sync clipboard") {
+            let fg_title = get_window_text_string(GetForegroundWindow());
+            if clip_sync::is_sensitive_app(&fg_title) {
+                st.show_caption("Skipped sync (sensitive app active)");
+                return;
+            }
+            let clip = read_clipboard_text();
+            match send_clip_udp(&st.clip_sync, &clip) {
+                Ok(()) => st.show_caption("Clipboard sent over LAN"),
+                Err(e) => {
+                    st.show_caption(&format!("Sync: {e}"));
+                    st.push_log(&format!("clip sync: {e}"));
+                }
+            }
+            return;
+        }
+        if matches!(norm_low.as_str(), "clipboard sync status" | "clip sync status") {
+            let msg = format!(
+                "Clip sync: {} · peer={}",
+                if st.clip_sync.enabled { "ON" } else { "OFF" },
+                if st.clip_sync.peer_addr.is_empty() { "unset" } else { &st.clip_sync.peer_addr }
+            );
+            st.show_caption(&msg);
+            st.push_log(&msg);
+            return;
+        }
+
+        // Offline Local Document Content Search (0 API calls)
+        if let Some(dcmd) = features::parse_doc_search(&text) {
+            match dcmd {
+                DocSearchCmd::Reindex => {
+                    let count = st.doc_index.refresh(&home_dir(), 300);
+                    let _ = doc_index::save_index(&st.doc_index_path, &st.doc_index);
+                    let msg = format!("Indexed {count} file(s) ({} total)", st.doc_index.entries.len());
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption(&msg);
+                    st.push_log(&msg);
+                }
+                DocSearchCmd::Query(q) => {
+                    if st.doc_index.entries.is_empty() {
+                        let _ = st.doc_index.refresh(&home_dir(), 300);
+                        let _ = doc_index::save_index(&st.doc_index_path, &st.doc_index);
+                    }
+                    let hits = st.doc_index.search(&q, 5);
+                    if hits.is_empty() {
+                        st.show_caption("No matching document content");
+                        st.push_log(&format!("doc search '{q}': 0 matches"));
+                    } else {
+                        for h in &hits {
+                            st.push_log(&format!("doc: {} — {}", h.path.display(), h.snippet));
+                        }
+                        let name = hits[0].path.file_name().unwrap_or_default().to_string_lossy();
+                        st.show_caption(&format!("Top match: {name}"));
+                    }
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                }
+            }
+            return;
+        }
+
         // Local Voice Macros & Timer / Reminder / Scheduled Close Engine (0 API calls)
         if let Some(ta) = features::parse_timer_command(&text) {
             match ta {
@@ -3208,22 +3538,85 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
             return;
         }
 
-        // Smart Window Manager (instant local Win32)
+        // Smart Window Manager (exact Win32 placement + named layouts)
         if let Some(wa) = features::parse_window_manager(&text) {
-            let cmd_raw = st.hwnd_cmd.0 as isize;
-            let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(80));
-                match wa {
-                    WindowAction::MinimizeAll => send_key_chord_now("win+d"),
-                    WindowAction::SnapActive(chord) => send_key_chord_now(chord),
+            match &wa {
+                WindowAction::SaveLayout(name) => {
+                    let fg = GetForegroundWindow();
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(fg, &mut rc);
+                    let mut layouts: std::collections::BTreeMap<String, [i32; 4]> =
+                        std::fs::read_to_string(&st.layouts_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                    layouts.insert(name.clone(), [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top]);
+                    if let Ok(json) = serde_json::to_string_pretty(&layouts) {
+                        let _ = std::fs::write(&st.layouts_path, json);
+                    }
+                    st.show_caption(&format!("Saved layout '{name}'"));
+                    st.push_log(&format!("saved window layout '{name}'"));
+                    return;
                 }
-                let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
-            });
-            st.orb_mood = OrbMood::Success;
-            st.show_orb();
-            st.show_caption("Window arranged");
-            return;
+                WindowAction::LoadLayout(name) => {
+                    let layouts: std::collections::BTreeMap<String, [i32; 4]> =
+                        std::fs::read_to_string(&st.layouts_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                    if let Some(&[x, y, w, h]) = layouts.get(name) {
+                        let cmd_raw = st.hwnd_cmd.0 as isize;
+                        let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(80));
+                            let fg = GetForegroundWindow();
+                            if !fg.0.is_null() {
+                                let _ = SetWindowPos(fg, None, x, y, w.max(200), h.max(120), SWP_NOZORDER);
+                            }
+                            let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                        });
+                        st.show_caption(&format!("Loaded layout '{name}'"));
+                    } else {
+                        st.show_caption(&format!("Layout '{name}' not found"));
+                    }
+                    return;
+                }
+                WindowAction::Center
+                | WindowAction::SplitLeft70
+                | WindowAction::SplitRight30
+                | WindowAction::Maximize
+                | WindowAction::NextMonitor => {
+                    let cmd_raw = st.hwnd_cmd.0 as isize;
+                    let wa_bg = wa.clone();
+                    let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(80));
+                        apply_window_action_win32(GetForegroundWindow(), &wa_bg);
+                        let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                    });
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption("Window arranged");
+                    return;
+                }
+                _ => {
+                    let cmd_raw = st.hwnd_cmd.0 as isize;
+                    let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(80));
+                        match wa {
+                            WindowAction::MinimizeAll => send_key_chord_now("win+d"),
+                            WindowAction::SnapActive(chord) => send_key_chord_now(chord),
+                            _ => {}
+                        }
+                        let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                    });
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption("Window arranged");
+                    return;
+                }
+            }
         }
 
         // Smart File Search (local natural language discovery)
@@ -3281,9 +3674,16 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
                     let mut launcher = WinLauncher;
                     match launcher.open_target(&target) {
                         Ok(()) => {
+                            let suggestion = st.habits.record_launch(&target);
+                            let _ = habits::save_habits(&st.habits_path, &st.habits);
                             st.orb_mood = OrbMood::Success;
                             st.show_orb();
-                            st.show_caption(&format!("Opened {target}"));
+                            if let Some(next_app) = suggestion {
+                                st.suggested_app = Some((next_app.clone(), Instant::now()));
+                                st.show_caption(&format!("Opened {target} · Next: {next_app}? (say 'yes')"));
+                            } else {
+                                st.show_caption(&format!("Opened {target}"));
+                            }
                             st.push_log(&format!("fast open: {target}"));
                             return;
                         }

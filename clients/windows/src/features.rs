@@ -252,6 +252,13 @@ pub fn parse_clipboard_ai(text: &str) -> Option<&'static str> {
 pub enum WindowAction {
     MinimizeAll,
     SnapActive(&'static str),
+    Center,
+    SplitLeft70,
+    SplitRight30,
+    Maximize,
+    NextMonitor,
+    SaveLayout(String),
+    LoadLayout(String),
 }
 
 pub fn parse_window_manager(text: &str) -> Option<WindowAction> {
@@ -264,6 +271,44 @@ pub fn parse_window_manager(text: &str) -> Option<WindowAction> {
     }
     if s == "snap right" || s == "put this on the right" {
         return Some(WindowAction::SnapActive("win+right"));
+    }
+    if matches!(s.as_str(), "center window" | "center this window" | "center this") {
+        return Some(WindowAction::Center);
+    }
+    if matches!(s.as_str(), "split 70/30" | "split 70 30" | "wide left") {
+        return Some(WindowAction::SplitLeft70);
+    }
+    if matches!(s.as_str(), "split 30/70" | "split 30 70" | "narrow right") {
+        return Some(WindowAction::SplitRight30);
+    }
+    if matches!(s.as_str(), "maximize window" | "maximize this window" | "maximize this") {
+        return Some(WindowAction::Maximize);
+    }
+    if matches!(s.as_str(), "move to monitor 2" | "next monitor" | "move to next monitor") {
+        return Some(WindowAction::NextMonitor);
+    }
+    if let Some(name) = s.strip_prefix("save layout as ") {
+        let k = name.trim();
+        if !k.is_empty() {
+            return Some(WindowAction::SaveLayout(k.to_string()));
+        }
+    }
+    if let Some(name) = s
+        .strip_prefix("load layout ")
+        .or_else(|| s.strip_prefix("switch to layout "))
+    {
+        let k = name.trim();
+        if !k.is_empty() {
+            return Some(WindowAction::LoadLayout(k.to_string()));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("load ")
+        && let Some(name) = rest.strip_suffix(" layout")
+    {
+        let k = name.trim();
+        if !k.is_empty() {
+            return Some(WindowAction::LoadLayout(k.to_string()));
+        }
     }
     None
 }
@@ -552,6 +597,39 @@ pub fn parse_timer_command(text: &str) -> Option<TimerAction> {
     None
 }
 
+/// Detect local full-text document search / re-index requests.
+pub fn parse_doc_search(text: &str) -> Option<DocSearchCmd> {
+    let s = strip_polite(text);
+    if matches!(
+        s.as_str(),
+        "index my documents" | "index documents" | "reindex documents" | "refresh document index"
+    ) {
+        return Some(DocSearchCmd::Reindex);
+    }
+    for prefix in [
+        "search docs for ",
+        "search documents for ",
+        "find file mentioning ",
+        "find doc mentioning ",
+        "find document mentioning ",
+        "search inside files for ",
+    ] {
+        if let Some(q) = s.strip_prefix(prefix) {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                return Some(DocSearchCmd::Query(trimmed.to_string()));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocSearchCmd {
+    Reindex,
+    Query(String),
+}
+
 /// Detect local system telemetry questions answered with 0 API calls.
 pub fn is_telemetry_query(text: &str) -> bool {
     let s = strip_polite(text).replace('\'', "");
@@ -606,6 +684,16 @@ mod tests {
         assert!(parse_clipboard_ai("open whatsapp").is_none());
         assert_eq!(parse_window_manager("minimize everything"), Some(WindowAction::MinimizeAll));
         assert_eq!(parse_window_manager("snap left"), Some(WindowAction::SnapActive("win+left")));
+        assert_eq!(parse_window_manager("center window"), Some(WindowAction::Center));
+        assert_eq!(parse_window_manager("split 70/30"), Some(WindowAction::SplitLeft70));
+        assert_eq!(
+            parse_window_manager("save layout as coding"),
+            Some(WindowAction::SaveLayout("coding".into()))
+        );
+        assert_eq!(
+            parse_window_manager("load study layout"),
+            Some(WindowAction::LoadLayout("study".into()))
+        );
     }
 
     #[test]

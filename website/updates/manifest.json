@@ -1,16 +1,16 @@
 {
   "version": "0.3.0",
-  "generated_at": "2026-12-21T11:48:42.410288+00:00",
+  "generated_at": "2026-12-21T12:26:12.421205+00:00",
   "files": [
     {
       "path": "Victor AI.exe",
-      "size": 2341376,
-      "sha256": "2C2E0F68DE9B73A27DC3B318B8EB9D4238816B8084B62A0A7FB7F4B9FBE2A319"
+      "size": 2591744,
+      "sha256": "443FE5976CDC62DFF4D85D244BD0D41320AFD446F843280B20A548390BD67E3D"
     },
     {
       "path": "bin/freefall-windows.exe",
-      "size": 2477056,
-      "sha256": "AFACD354DEAA46FD50F6660C04F92FACE9B75501087CD408FC3A233F38E4637D"
+      "size": 2722304,
+      "sha256": "76BB4D0B25332F3D4A46103B2B65F03BF6048B3E3A1257C03FC3D68650D55093"
     },
     {
       "path": "Victor AI.cmd",

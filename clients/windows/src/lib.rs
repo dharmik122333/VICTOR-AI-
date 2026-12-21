@@ -23,14 +23,20 @@
 pub mod audio;
 pub mod background;
 pub mod brain;
+pub mod clip_sync;
+pub mod defense;
+pub mod doc_index;
 pub mod features;
 pub mod frame;
 pub mod gui;
+pub mod habits;
 pub mod hooks;
 pub mod keys;
+pub mod macros;
 pub mod memory;
 pub mod overlay;
 pub mod uia;
+pub mod voice_gate;
 pub mod winlist;
 
 #[cfg(windows)]
