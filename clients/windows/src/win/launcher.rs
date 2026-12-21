@@ -4,6 +4,8 @@
 //! `FOLDERID_AppsFolder` (`shell:AppsFolder\<AppID>`) for Microsoft Store / UWP
 //! apps (such as WhatsApp) and Start Menu apps.
 
+use std::sync::{Mutex, OnceLock};
+
 use freefall_client_core::backend::OpenLauncher;
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -39,8 +41,11 @@ fn resolve_alias(target: &str) -> &str {
         "wordpad" => "write.exe",
         "chrome" | "google chrome" => "chrome.exe",
         "edge" | "microsoft edge" => "msedge.exe",
+        "vscode" | "vs code" | "code" => "code",
+        "terminal" | "windows terminal" => "wt.exe",
         "settings" | "windows settings" => "ms-settings:",
         "store" | "microsoft store" => "ms-windows-store:",
+        "whatsapp" => "whatsapp:",
         _ => target.trim(),
     }
 }
@@ -68,12 +73,47 @@ unsafe fn take_pwstr(pw: PWSTR) -> Option<String> {
     }
 }
 
+fn appsfolder_cache() -> &'static Mutex<Vec<(String, String)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn match_appsfolder_cached(q: &str, entries: &[(String, String)]) -> Option<String> {
+    let mut best: Option<(u8, usize, String)> = None;
+    for (d_low, app_id) in entries {
+        let rank = if d_low == q {
+            Some(0u8)
+        } else if d_low.starts_with(q) || d_low.split_whitespace().any(|w| w == q) {
+            Some(1u8)
+        } else if d_low.contains(q) {
+            Some(2u8)
+        } else {
+            None
+        };
+        if let Some(r) = rank {
+            let cand = (r, d_low.len(), app_id.clone());
+            if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                best = Some(cand);
+            }
+        }
+    }
+    best.map(|(_, _, id)| id)
+}
+
 /// Look up an installed desktop or Store app's `AppsFolder` AppID by display name.
+/// Results are cached in memory so repeat launches are instant.
 fn find_appsfolder_id(query: &str) -> Option<String> {
     let q = query.trim().trim_end_matches(".exe").to_ascii_lowercase();
     if q.is_empty() || q.contains('\\') || q.contains('/') || q.contains(':') {
         return None;
     }
+    if let Ok(guard) = appsfolder_cache().lock()
+        && !guard.is_empty()
+        && let Some(hit) = match_appsfolder_cached(&q, &guard)
+    {
+        return Some(hit);
+    }
+    let mut entries = Vec::new();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(folder): Result<IShellItem, _> = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else {
@@ -83,7 +123,6 @@ fn find_appsfolder_id(query: &str) -> Option<String> {
             return None;
         };
 
-        let mut best: Option<(u8, usize, String)> = None;
         let mut items: [Option<IShellItem>; 1] = [None];
         let mut fetched = 0u32;
         while enumerator.Next(&mut items, Some(&mut fetched)).is_ok() && fetched > 0 {
@@ -93,27 +132,18 @@ fn find_appsfolder_id(query: &str) -> Option<String> {
                 && let Ok(id_pw) = item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)
                 && let Some(app_id) = take_pwstr(id_pw)
             {
-                let d_low = disp.trim().to_ascii_lowercase();
-                let rank = if d_low == q {
-                    Some(0u8)
-                } else if d_low.starts_with(&q) || d_low.split_whitespace().any(|w| w == q) {
-                    Some(1u8)
-                } else if d_low.contains(&q) {
-                    Some(2u8)
-                } else {
-                    None
-                };
-                if let Some(r) = rank {
-                    let cand = (r, d_low.len(), app_id);
-                    if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
-                        best = Some(cand);
-                    }
-                }
+                entries.push((disp.trim().to_ascii_lowercase(), app_id));
             }
             fetched = 0;
         }
-        best.map(|(_, _, id)| id)
     }
+    let hit = match_appsfolder_cached(&q, &entries);
+    if !entries.is_empty()
+        && let Ok(mut guard) = appsfolder_cache().lock()
+    {
+        *guard = entries;
+    }
+    hit
 }
 
 impl OpenLauncher for WinLauncher {
@@ -154,7 +184,8 @@ mod tests {
     #[test]
     fn validates_schemes_and_resolves_aliases() {
         assert_eq!(validate_target("notepad").unwrap(), "notepad.exe");
-        assert_eq!(validate_target("WhatsApp").unwrap(), "WhatsApp");
+        assert_eq!(validate_target("WhatsApp").unwrap(), "whatsapp:");
+        assert_eq!(validate_target("vscode").unwrap(), "code");
         assert!(validate_target("cmd:calc").is_err());
         assert!(validate_target("powershell:whoami").is_err());
         assert!(validate_target("   ").is_err());

@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::brain;
-use crate::features::{self, WindowAction};
+use crate::features::{self, FastLocalAction, WindowAction};
 use crate::gui::{
     ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, LIVE_PRESETS, OrbMood,
     PLANNER_PRESETS, STT_PRESETS, api_key_env_for_provider, append_history_to, brain_config_path,
@@ -1646,6 +1646,48 @@ except Exception:
     });
 }
 
+fn send_unicode_text_now(text: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+        VIRTUAL_KEY,
+    };
+    let mut inputs = Vec::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buf).iter().copied() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: crate::keys::EXTRA_INFO,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYBD_EVENT_FLAGS(KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0),
+                        time: 0,
+                        dwExtraInfo: crate::keys::EXTRA_INFO,
+                    },
+                },
+            });
+        }
+    }
+    if !inputs.is_empty() {
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
 fn send_key_chord_now(chord: &str) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
@@ -2764,6 +2806,42 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
         }
 
         let mode = st.settings.parsed_mode();
+
+        // Fast local path in Drive mode: single-step `open <app>` and `type <text>`
+        // execute in milliseconds without waiting for a brain round-trip or API quota.
+        if mode == Mode::Drive
+            && let Some(fast) = features::parse_fast_local(&text)
+        {
+            match fast {
+                FastLocalAction::Open(target) => {
+                    let mut launcher = WinLauncher;
+                    match launcher.open_target(&target) {
+                        Ok(()) => {
+                            st.orb_mood = OrbMood::Success;
+                            st.show_orb();
+                            st.show_caption(&format!("Opened {target}"));
+                            st.push_log(&format!("fast open: {target}"));
+                            return;
+                        }
+                        Err(e) => {
+                            st.push_log(&format!("fast open fallback ({e})"));
+                        }
+                    }
+                }
+                FastLocalAction::TypeText(body) => {
+                    let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                    std::thread::sleep(Duration::from_millis(90));
+                    send_unicode_text_now(&body);
+                    let _ = ShowWindow(st.hwnd_cmd, SW_SHOWNA);
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption("Typed text");
+                    st.push_log(&format!("fast type: {} chars", body.chars().count()));
+                    return;
+                }
+            }
+        }
+
         let _ = st.cmd_tx.send(GuiCommand::Submit {
             text,
             mode,
@@ -3080,6 +3158,7 @@ fn run_session_worker(
     };
 
     let mut conn: Option<(Client<WsTransport>, Option<brain::StartedBrain>, Monitor)> = None;
+    let mut pending_submits: VecDeque<(String, Mode, Option<String>)> = VecDeque::new();
     let mut last_frame = Instant::now() - Duration::from_secs(10);
     let mut prev_results = 0usize;
     let mut need_reconnect = true;
@@ -3095,7 +3174,25 @@ fn run_session_worker(
                 }
                 Err(e) => {
                     notify(GuiEvent::Status(format!("brain error: {e}")));
-                    thread::sleep(Duration::from_secs(2));
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+
+        if let Some((c, _, _)) = &mut conn {
+            while let Some((text, mode, private_app)) = pending_submits.pop_front() {
+                if settings.parsed_mode() != mode || settings.private_app != private_app {
+                    pending_submits.push_front((text, mode, private_app));
+                    break;
+                }
+                if last_frame.elapsed() >= Duration::from_millis(2000) {
+                    let _ = c.capture_once();
+                    last_frame = Instant::now();
+                }
+                if let Err(e) = c.send_text(&text) {
+                    notify(GuiEvent::Status(format!("send failed: {e}")));
+                    need_reconnect = true;
+                    break;
                 }
             }
         }
@@ -3122,7 +3219,7 @@ fn run_session_worker(
                 GuiCommand::Submit { text, mode, private_app } => {
                     if settings.parsed_mode() != mode || settings.private_app != private_app {
                         settings.mode = mode.as_str().into();
-                        settings.private_app = private_app;
+                        settings.private_app = private_app.clone();
                         drop(conn.take());
                         match connect_gui_client(&brain_url, &settings, &ev_tx, &confirm_replies, host_hwnd, &overlay) {
                             Ok(c) => {
@@ -3137,12 +3234,18 @@ fn run_session_worker(
                         }
                     }
                     if let Some((c, _, _)) = &mut conn {
-                        let _ = c.capture_once();
-                        last_frame = Instant::now();
+                        if last_frame.elapsed() >= Duration::from_millis(2000) {
+                            let _ = c.capture_once();
+                            last_frame = Instant::now();
+                        }
                         if let Err(e) = c.send_text(&text) {
                             notify(GuiEvent::Status(format!("send failed: {e}")));
+                            pending_submits.push_back((text, mode, private_app));
                             need_reconnect = true;
                         }
+                    } else {
+                        pending_submits.push_back((text, mode, private_app));
+                        notify(GuiEvent::Status("Queued — connecting to brain...".into()));
                     }
                 }
                 GuiCommand::SetMic(on) => {
@@ -3230,7 +3333,7 @@ fn run_session_worker(
                 need_reconnect = true;
                 continue;
             }
-            let pump_ms = if c.live_on() || c.mic_active() { 6 } else { 10 };
+            let pump_ms = if c.live_on() || c.mic_active() { 4 } else { 6 };
             if let Err(e) = c.pump_drain(Duration::from_millis(pump_ms)) {
                 notify(GuiEvent::Status(format!("session closed: {e}")));
                 need_reconnect = true;
@@ -3239,11 +3342,11 @@ fn run_session_worker(
             let cmd_ran = c.results.len() != prev_results;
             prev_results = c.results.len();
             let frame_interval = if c.live_on() {
-                Duration::from_millis(750)
+                Duration::from_millis(500)
             } else {
-                Duration::from_millis(1000)
+                Duration::from_millis(900)
             };
-            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(120)) || last_frame.elapsed() >= frame_interval
+            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(80)) || last_frame.elapsed() >= frame_interval
             {
                 let _ = c.capture_once();
                 last_frame = Instant::now();

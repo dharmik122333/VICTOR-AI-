@@ -268,6 +268,79 @@ pub fn parse_window_manager(text: &str) -> Option<WindowAction> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastLocalAction {
+    Open(String),
+    TypeText(String),
+}
+
+/// Match simple, unambiguous single-step commands (`open whatsapp`, `open chrome`,
+/// `type hello`) so they execute instantly in Drive mode without waiting for a
+/// brain round-trip, screenshot capture, or API quota. Multi-step phrases
+/// (`open whatsapp and send hi`) return `None` and go to the AI brain.
+pub fn parse_fast_local(text: &str) -> Option<FastLocalAction> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 240 {
+        return None;
+    }
+    let norm = strip_polite(trimmed);
+    let lower_orig = trimmed.to_ascii_lowercase();
+
+    if let Some(rest) = norm.strip_prefix("open ") {
+        let target = rest
+            .trim()
+            .trim_start_matches("the ")
+            .trim_start_matches("my ")
+            .trim_end_matches(" app")
+            .trim_end_matches(" application")
+            .trim();
+        let bad_words = [
+            "and", "then", "to", "in", "into", "on", "with", "for", "from", "at", "say", "send", "type", "search",
+            "write", "message", "call",
+        ];
+        if !target.is_empty()
+            && target.len() <= 60
+            && target.split_whitespace().count() <= 4
+            && !target.contains([',', ';', '?'])
+            && !target
+                .split_whitespace()
+                .any(|w| bad_words.contains(&w))
+            && !matches!(target, "tab" | "window" | "it" | "this" | "that" | "new tab")
+        {
+            return Some(FastLocalAction::Open(target.to_string()));
+        }
+    }
+
+    if lower_orig.starts_with("type ") || lower_orig.starts_with("write ") {
+        let prefix_len = if lower_orig.starts_with("type ") { 5 } else { 6 };
+        let body_raw = trimmed[prefix_len..].trim();
+        if body_raw.is_empty() {
+            return None;
+        }
+        let quoted = (body_raw.len() >= 2 && body_raw.starts_with('"') && body_raw.ends_with('"'))
+            || (body_raw.len() >= 2 && body_raw.starts_with('\'') && body_raw.ends_with('\''));
+        if quoted {
+            let inner = &body_raw[1..body_raw.len() - 1];
+            if !inner.is_empty() {
+                return Some(FastLocalAction::TypeText(inner.to_string()));
+            }
+            return None;
+        }
+        let b_low = body_raw.to_ascii_lowercase();
+        let tasky = b_low.starts_with("a ")
+            || b_low.starts_with("an ")
+            || b_low.starts_with("the ")
+            || b_low.contains(" and ")
+            || b_low.contains(" then ")
+            || b_low.contains(" to ");
+        if !tasky {
+            return Some(FastLocalAction::TypeText(body_raw.to_string()));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +374,24 @@ mod tests {
         assert!(parse_clipboard_ai("open whatsapp").is_none());
         assert_eq!(parse_window_manager("minimize everything"), Some(WindowAction::MinimizeAll));
         assert_eq!(parse_window_manager("snap left"), Some(WindowAction::SnapActive("win+left")));
+    }
+
+    #[test]
+    fn parses_fast_local_open_and_type_without_hijacking_tasks() {
+        assert_eq!(
+            parse_fast_local("open whatsapp"),
+            Some(FastLocalAction::Open("whatsapp".into()))
+        );
+        assert_eq!(
+            parse_fast_local("Victor, open the notepad app"),
+            Some(FastLocalAction::Open("notepad".into()))
+        );
+        assert_eq!(parse_fast_local("open whatsapp and send hi"), None);
+        assert_eq!(parse_fast_local("type hi"), Some(FastLocalAction::TypeText("hi".into())));
+        assert_eq!(
+            parse_fast_local("type \"Hello World!\""),
+            Some(FastLocalAction::TypeText("Hello World!".into()))
+        );
+        assert_eq!(parse_fast_local("type a reply to Anna"), None);
     }
 }
