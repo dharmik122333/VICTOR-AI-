@@ -182,6 +182,12 @@ const IDM_SFX_OFF: usize = 2036;
 const IDM_GHOST_PROTOCOL: usize = 2037;
 const IDM_PRIVACY_SHIELD: usize = 2038;
 const IDM_SYNC_WALLPAPER: usize = 2039;
+const IDM_ELEM_DOOM: usize = 2040;
+const IDM_ELEM_FIRE: usize = 2041;
+const IDM_ELEM_WATER: usize = 2042;
+const IDM_ELEM_LIGHTNING: usize = 2043;
+const IDM_ELEM_WIND: usize = 2044;
+const IDM_ELEM_EARTH: usize = 2045;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
@@ -738,8 +744,11 @@ impl AppUiState {
                 );
             }
             let active_speak = self.orb_model_speaking || self.orb_user_speaking || self.mic_holding;
+            let elem_anim = self.settings.orb_element != "doom";
             let want_ms = if active_speak {
                 100
+            } else if elem_anim {
+                130
             } else if self.live_on || self.settings.auto_wake_on_speech {
                 200
             } else {
@@ -2388,7 +2397,9 @@ fn render_orb_layered(st: &AppUiState) {
         let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), size * size * 4);
 
         let logo_half = logo_draw * 0.5;
-        let max_r_sq = (outer_r + 2.5) * (outer_r + 2.5);
+        let elem = st.settings.orb_element.as_str();
+        let max_r_sq = (outer_r + if elem == "doom" { 2.5 } else { 5.5 }) * (outer_r + if elem == "doom" { 2.5 } else { 5.5 });
+        let (base_rr, base_gg, base_bb) = st.orb_mood.color_rgb(&st.settings.orb_theme);
         for y in 0..size {
             let dy = (y as f32) + 0.5 - cy;
             let dy_sq = dy * dy;
@@ -2410,24 +2421,64 @@ fn render_orb_layered(st: &AppUiState) {
                 let mut out_r = 0.0f32;
                 let mut out_a = 0.0f32;
 
-                // Soft glowing outer mood-reactive ring (Living Orb 2.0)
-                if halo_alpha_max > 0.0 && dist >= disc_r - 2.0 && dist <= outer_r + 2.0 {
+                // Soft glowing outer elemental / mood-reactive ring
+                if dist >= disc_r - 2.5 && dist <= outer_r + 5.0 {
                     let ring_mid = (disc_r + outer_r) * 0.5;
-                    let ring_w = ((outer_r - disc_r) * 0.5).max(1.2) + 1.4;
-                    let fall = (1.0 - ((dist - ring_mid).abs() / ring_w)).clamp(0.0, 1.0);
-                    let a = (halo_alpha_max * fall) / 255.0;
-                    let (rr, gg, bb) = st.orb_mood.color_rgb(&st.settings.orb_theme);
-                    out_r = rr * a;
-                    out_g = gg * a;
-                    out_b = bb * a;
+                    let ring_w = ((outer_r - disc_r) * 0.5).max(1.2) + 1.8;
+                    let angle = dy.atan2(dx);
+                    let (er, eg, eb, boost, rad_off) = match elem {
+                        "fire" => {
+                            let up = (-dy / dist.max(1.0)).clamp(-1.0, 1.0);
+                            let flicker = ((angle * 7.0 + t * 2.4).sin() * 0.5 + 0.5)
+                                * ((angle * 13.0 - t * 3.1).sin() * 0.5 + 0.5);
+                            let tongue = (up * 0.55 + 0.45) * flicker;
+                            let r = 255.0;
+                            let g = 110.0 + 135.0 * tongue;
+                            let b = 20.0 + 60.0 * tongue * tongue;
+                            (r, g, b, 0.9 + 0.9 * tongue, 3.0 * tongue)
+                        }
+                        "water" => {
+                            let ripple = ((dist * 0.95 - t * 2.2).sin() * 0.5 + 0.5)
+                                * ((angle * 3.0 + t * 1.1).sin() * 0.25 + 0.75);
+                            (32.0 + 60.0 * ripple, 185.0 + 65.0 * ripple, 255.0, 0.7 + 0.8 * ripple, 1.8 * ripple)
+                        }
+                        "lightning" => {
+                            let spike = (angle * 11.0 + t * 5.0).sin().abs().powi(6);
+                            let flash = ((t * 4.7).sin() * 0.5 + 0.5) * 0.6 + 0.4;
+                            let arc = spike * flash;
+                            (130.0 + 125.0 * arc, 215.0 + 40.0 * arc, 255.0, 0.65 + 1.45 * arc, 3.8 * arc)
+                        }
+                        "wind" => {
+                            let swirl = ((angle * 4.0 - t * 3.0 + dist * 0.14).sin() * 0.5 + 0.5).powi(2);
+                            (170.0 + 70.0 * swirl, 245.0, 225.0 + 30.0 * swirl, 0.55 + 0.95 * swirl, 2.0 * swirl)
+                        }
+                        "earth" => {
+                            let rune = ((angle * 6.0 + t * 0.65).cos() * 0.5 + 0.5).powi(3);
+                            (110.0 + 130.0 * rune, 195.0 + 35.0 * rune, 75.0 + 40.0 * rune, 0.75 + 0.7 * rune, 1.2 * rune)
+                        }
+                        _ => (base_rr, base_gg, base_bb, 1.0, 0.0),
+                    };
+                    let fall = (1.0 - ((dist - (ring_mid + rad_off)).abs() / (ring_w + rad_off * 0.5))).clamp(0.0, 1.0);
+                    let alpha_base = if elem == "doom" { halo_alpha_max } else { halo_alpha_max.max(175.0) };
+                    let a = ((alpha_base * fall * boost) / 255.0).clamp(0.0, 0.96);
+                    out_r = er * a;
+                    out_g = eg * a;
+                    out_b = eb * a;
                     out_a = a;
                 }
 
-                // Translucent obsidian circular badge backing with mood/theme border
+                // Translucent obsidian circular badge backing with mood/element border
                 if dist <= disc_r + 0.8 {
                     let cov = (disc_r + 0.8 - dist).clamp(0.0, 1.0);
                     let badge_a = cov * ((st.settings.orb_opacity.clamp(40, 100) as f32) / 100.0);
-                    let (tr, tg, tb) = st.orb_mood.color_rgb(&st.settings.orb_theme);
+                    let (tr, tg, tb) = match elem {
+                        "fire" => (255.0, 128.0, 32.0),
+                        "water" => (45.0, 200.0, 255.0),
+                        "lightning" => (170.0, 225.0, 255.0),
+                        "wind" => (185.0, 248.0, 228.0),
+                        "earth" => (160.0, 210.0, 88.0),
+                        _ => (base_rr, base_gg, base_bb),
+                    };
                     let edge_border = if dist >= disc_r - 2.0 {
                         (tr, tg, tb)
                     } else {
@@ -2899,6 +2950,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     IDM_RESET_ORB => {
                         st.settings.custom_logo_path = None;
                         st.settings.orb_theme = "doom".into();
+                        st.settings.orb_element = "doom".into();
                         st.settings.orb_x = None;
                         st.settings.orb_y = None;
                         st.custom_logo_bgra = None;
@@ -3076,6 +3128,21 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                             st.show_caption("Could not read wallpaper");
                         }
                     }
+                    IDM_ELEM_DOOM | IDM_ELEM_FIRE | IDM_ELEM_WATER | IDM_ELEM_LIGHTNING | IDM_ELEM_WIND | IDM_ELEM_EARTH => {
+                        let el = match id {
+                            IDM_ELEM_FIRE => "fire",
+                            IDM_ELEM_WATER => "water",
+                            IDM_ELEM_LIGHTNING => "lightning",
+                            IDM_ELEM_WIND => "wind",
+                            IDM_ELEM_EARTH => "earth",
+                            _ => "doom",
+                        };
+                        st.settings.orb_element = el.into();
+                        let _ = save_settings_to(&st.settings_path, &st.settings);
+                        sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Wake);
+                        st.show_orb();
+                        st.show_caption(&format!("Element FX: {el}"));
+                    }
                     IDM_QUIT => {
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                         let _ = st.cmd_tx.send(GuiCommand::Quit);
@@ -3099,40 +3166,69 @@ unsafe fn show_orb_menu(host_hwnd: HWND, orb_hwnd: HWND, st: &AppUiState) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let chk = |on: bool| if on { MF_CHECKED.0 } else { MF_UNCHECKED.0 };
+        let chk = |on: bool| {
+            windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(
+                MF_STRING.0 | if on { MF_CHECKED.0 } else { MF_UNCHECKED.0 },
+            )
+        };
         let bar_open = IsWindowVisible(st.hwnd_cmd).as_bool();
-        let toggle_lbl = if bar_open { w!("Hide Victor Bar") } else { w!("Open Victor Bar") };
-        let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE_BAR, toggle_lbl);
-        let _ = AppendMenuW(
-            menu,
-            windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(MF_STRING.0 | chk(st.live_on)),
-            IDM_LIVE,
-            w!("Live Voice && Vision"),
-        );
+        let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE_BAR, if bar_open { w!("Hide Victor Bar") } else { w!("Open Victor Bar") });
+        let _ = AppendMenuW(menu, chk(st.live_on), IDM_LIVE, w!("Live Voice && Vision"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+        // Elements submenu (live animated shaders)
+        if let Ok(sub_el) = CreatePopupMenu() {
+            let el = st.settings.orb_element.as_str();
+            let _ = AppendMenuW(sub_el, chk(el == "doom"), IDM_ELEM_DOOM, w!("Doom Emerald"));
+            let _ = AppendMenuW(sub_el, chk(el == "fire"), IDM_ELEM_FIRE, w!("Fire (Flames)"));
+            let _ = AppendMenuW(sub_el, chk(el == "water"), IDM_ELEM_WATER, w!("Water (Ripples)"));
+            let _ = AppendMenuW(sub_el, chk(el == "lightning"), IDM_ELEM_LIGHTNING, w!("Lightning (Arcs)"));
+            let _ = AppendMenuW(sub_el, chk(el == "wind"), IDM_ELEM_WIND, w!("Wind (Vortex)"));
+            let _ = AppendMenuW(sub_el, chk(el == "earth"), IDM_ELEM_EARTH, w!("Earth (Runes)"));
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, sub_el.0 as usize, w!("Elements (Orb FX)"));
+        }
+
+        // Quick Actions submenu
+        if let Ok(sub_qa) = CreatePopupMenu() {
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_ERROR_SNIPER, w!("Error Sniper (Explain Error)"));
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_FOCUS_ARENA, w!("Focus Arena (25m Pomodoro)"));
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_GHOST_GUIDE, w!("Ghost Guide Mode (Point Only)"));
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_CLIPBOARD_SUM, w!("Clipboard AI: Summarize"));
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_UNDO_LAST, w!("Undo Last Action"));
+            let _ = AppendMenuW(sub_qa, chk(st.privacy_shield_on), IDM_PRIVACY_SHIELD, w!("Privacy Shield (Dim Screen)"));
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_MEMORY, w!("Memory && Routines..."));
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, sub_qa.0 as usize, w!("Quick Actions"));
+        }
+
+        // Customize submenu
+        if let Ok(sub_cust) = CreatePopupMenu() {
+            let th = st.settings.orb_theme.as_str();
+            let _ = AppendMenuW(sub_cust, MF_STRING, IDM_UPLOAD_LOGO, w!("Upload Custom Logo..."));
+            let _ = AppendMenuW(sub_cust, MF_STRING, IDM_SYNC_WALLPAPER, w!("Sync Orb to Wallpaper"));
+            let _ = AppendMenuW(sub_cust, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(sub_cust, chk(th == "doom"), IDM_THEME_DOOM, w!("Theme: Doom Emerald"));
+            let _ = AppendMenuW(sub_cust, chk(th == "cyan"), IDM_THEME_CYAN, w!("Theme: Arc Cyan"));
+            let _ = AppendMenuW(sub_cust, chk(th == "crimson"), IDM_THEME_CRIMSON, w!("Theme: Crimson"));
+            let _ = AppendMenuW(sub_cust, chk(th == "gold"), IDM_THEME_GOLD, w!("Theme: Gold"));
+            let _ = AppendMenuW(sub_cust, chk(th == "violet"), IDM_THEME_VIOLET, w!("Theme: Violet"));
+            let _ = AppendMenuW(sub_cust, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(sub_cust, MF_STRING, IDM_RESET_ORB, w!("Reset Orb Default"));
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, sub_cust.0 as usize, w!("Customize Orb"));
+        }
+
+        // Sound Packs submenu
+        if let Ok(sub_sfx) = CreatePopupMenu() {
+            let sp = st.settings.sound_pack.as_str();
+            let _ = AppendMenuW(sub_sfx, chk(sp == "doom"), IDM_SFX_DOOM, w!("Doom"));
+            let _ = AppendMenuW(sub_sfx, chk(sp == "arc"), IDM_SFX_ARC, w!("Arc"));
+            let _ = AppendMenuW(sub_sfx, chk(sp == "minimal"), IDM_SFX_MINIMAL, w!("Minimal"));
+            let _ = AppendMenuW(sub_sfx, chk(sp == "off"), IDM_SFX_OFF, w!("Mute"));
+            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, sub_sfx.0 as usize, w!("Sound Packs"));
+        }
+
         let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("API Settings && Setup..."));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_CLIPBOARD_SUM, w!("Clipboard AI: Summarize"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_ERROR_SNIPER, w!("Error Sniper (Explain Error)"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_FOCUS_ARENA, w!("Focus Arena (25m Pomodoro)"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_GHOST_GUIDE, w!("Ghost Guide Mode (Point Only)"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_UNDO_LAST, w!("Undo Last Action"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_PRIVACY_SHIELD, w!("Privacy Shield (Dim Screen)"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_SYNC_WALLPAPER, w!("Sync Orb to Wallpaper"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_GHOST_PROTOCOL, w!("Ghost Protocol (Lock PC)"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_MEMORY, w!("Memory && Routines..."));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_DOOM, w!("Sound Pack: Doom"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_ARC, w!("Sound Pack: Arc"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_MINIMAL, w!("Sound Pack: Minimal"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_OFF, w!("Sound Pack: Mute"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, IDM_UPLOAD_LOGO, w!("Upload Custom Logo..."));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_DOOM, w!("Theme: Doom Emerald"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_CYAN, w!("Theme: Arc Cyan"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_CRIMSON, w!("Theme: Crimson"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_GOLD, w!("Theme: Gold"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_VIOLET, w!("Theme: Violet"));
-        let _ = AppendMenuW(menu, MF_STRING, IDM_RESET_ORB, w!("Reset Orb Default"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_STOP, w!("Stop Everything (Esc x2)"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Close Victor (Stop Brain)"));
@@ -3496,6 +3592,24 @@ fn execute_command_text(st: &mut AppUiState, text: String) {
             ensure_privacy_shield(st, false);
             st.show_caption("Privacy Shield OFF");
             st.push_log("Privacy Shield OFF");
+            return;
+        }
+
+        // Elemental Orb FX commands ("element fire", "element water", etc.)
+        if let Some(el_name) = norm_shield.strip_prefix("element ") {
+            let el = match el_name.trim() {
+                "fire" | "flame" | "flames" => "fire",
+                "water" | "aqua" | "ripple" => "water",
+                "lightning" | "electric" | "thunder" | "storm" => "lightning",
+                "wind" | "air" | "vortex" => "wind",
+                "earth" | "nature" | "stone" => "earth",
+                _ => "doom",
+            };
+            st.settings.orb_element = el.into();
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Wake);
+            st.show_orb();
+            st.show_caption(&format!("Element FX: {el}"));
             return;
         }
 

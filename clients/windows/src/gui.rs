@@ -142,6 +142,8 @@ pub struct GuiSettings {
     pub custom_logo_path: Option<String>,
     #[serde(default = "default_orb_theme")]
     pub orb_theme: String,
+    #[serde(default = "default_orb_element")]
+    pub orb_element: String,
     #[serde(default = "default_orb_size")]
     pub orb_size: i32,
     #[serde(default = "default_orb_opacity")]
@@ -170,6 +172,9 @@ fn default_app_name() -> String {
     "Victor".into()
 }
 fn default_orb_theme() -> String {
+    "doom".into()
+}
+fn default_orb_element() -> String {
     "doom".into()
 }
 fn default_orb_size() -> i32 {
@@ -365,6 +370,7 @@ impl Default for GuiSettings {
             app_name: default_app_name(),
             custom_logo_path: None,
             orb_theme: default_orb_theme(),
+            orb_element: default_orb_element(),
             orb_size: default_orb_size(),
             orb_opacity: default_orb_opacity(),
             orb_x: None,
