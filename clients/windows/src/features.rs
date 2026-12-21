@@ -630,6 +630,95 @@ pub enum DocSearchCmd {
     Query(String),
 }
 
+/// Split a multi-action sentence into ordered local command steps when it uses
+/// chaining connectors (`" then "`, `" and then "`, `"; "`, `" and "`).
+/// Never splits inside quotes or single-task phrases like `"remind me to ..."`.
+pub fn split_command_chain(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 400 {
+        return Vec::new();
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("remember ") || low.starts_with("remind me ") || low.starts_with("start recording ") {
+        return Vec::new();
+    }
+    let mut normalized = trimmed.to_string();
+    for sep in [" and then ", " then ", "; ", " and "] {
+        normalized = replace_case_insensitive_outside_quotes(&normalized, sep, "\n");
+    }
+    let parts: Vec<String> = normalized
+        .lines()
+        .map(|s| s.trim().trim_end_matches(['.', '!', '?']).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() >= 2 && parts.len() <= 6 {
+        parts
+    } else {
+        Vec::new()
+    }
+}
+
+fn replace_case_insensitive_outside_quotes(input: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_quote = false;
+    let bytes = input.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '"' || ch == '\'' {
+            in_quote = !in_quote;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_quote
+            && i + n_bytes.len() <= bytes.len()
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + n_bytes.len())
+            && input[i..i + n_bytes.len()].eq_ignore_ascii_case(needle)
+        {
+            out.push_str(replacement);
+            i += n_bytes.len();
+            continue;
+        }
+        if let Some(c) = input[i..].chars().next() {
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Map an RGB wallpaper dominant color to the closest Victor orb theme name.
+pub fn rgb_to_orb_theme(r: u8, g: u8, b: u8) -> &'static str {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c.saturating_sub(min_c) < 20 {
+        return "doom";
+    }
+    if g >= r && g >= b {
+        "doom"
+    } else if b >= r && b > g {
+        if r > 110 { "violet" } else { "cyan" }
+    } else if g > 130 {
+        "gold"
+    } else {
+        "crimson"
+    }
+}
+
+/// Detect Ghost Protocol / PC Lock phrases.
+pub fn is_ghost_protocol(text: &str) -> bool {
+    let s = strip_polite(text);
+    matches!(
+        s.as_str(),
+        "ghost protocol" | "stealth mode" | "lock pc" | "lock my pc" | "lock computer" | "panic lock"
+    )
+}
+
 /// Detect local system telemetry questions answered with 0 API calls.
 pub fn is_telemetry_query(text: &str) -> bool {
     let s = strip_polite(text).replace('\'', "");
@@ -776,5 +865,20 @@ mod tests {
         assert!(is_telemetry_query("how's my PC?"));
         assert!(is_telemetry_query("battery status"));
         assert!(!is_telemetry_query("open chrome"));
+    }
+
+    #[test]
+    fn splits_command_chains_and_maps_wallpaper_themes() {
+        let chain = split_command_chain("open chrome and search google for rust then snap left and set a 30 min timer");
+        assert_eq!(chain, vec!["open chrome", "search google for rust", "snap left", "set a 30 min timer"]);
+        assert!(split_command_chain("open chrome").is_empty());
+        assert!(split_command_chain("remind me to drink water in 30 mins").is_empty());
+        assert_eq!(rgb_to_orb_theme(20, 190, 90), "doom");
+        assert_eq!(rgb_to_orb_theme(20, 140, 220), "cyan");
+        assert_eq!(rgb_to_orb_theme(220, 40, 50), "crimson");
+        assert_eq!(rgb_to_orb_theme(230, 180, 30), "gold");
+        assert_eq!(rgb_to_orb_theme(160, 50, 220), "violet");
+        assert!(is_ghost_protocol("Victor, ghost protocol!"));
+        assert!(is_ghost_protocol("lock my pc"));
     }
 }

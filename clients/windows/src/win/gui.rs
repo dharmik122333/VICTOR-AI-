@@ -179,6 +179,9 @@ const IDM_SFX_DOOM: usize = 2033;
 const IDM_SFX_ARC: usize = 2034;
 const IDM_SFX_MINIMAL: usize = 2035;
 const IDM_SFX_OFF: usize = 2036;
+const IDM_GHOST_PROTOCOL: usize = 2037;
+const IDM_PRIVACY_SHIELD: usize = 2038;
+const IDM_SYNC_WALLPAPER: usize = 2039;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
@@ -463,6 +466,112 @@ fn send_clip_udp(cfg: &ClipSyncConfig, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn LockWorkStation() -> i32;
+    fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut core::ffi::c_void, f_win_ini: u32) -> i32;
+    fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+}
+
+const SPI_GETDESKWALLPAPER: u32 = 0x0073;
+const LWA_ALPHA: u32 = 0x02;
+
+fn trigger_ghost_protocol() {
+    thread::spawn(|| {
+        // 1. Mute system audio
+        send_key_chord_now("mute");
+        // 2. Minimize everything
+        send_key_chord_now("win+d");
+        thread::sleep(Duration::from_millis(60));
+        // 3. Lock Windows immediately
+        unsafe {
+            let _ = LockWorkStation();
+        }
+    });
+}
+
+fn ensure_privacy_shield(st: &mut AppUiState, on: bool) {
+    st.privacy_shield_on = on;
+    unsafe {
+        if on {
+            let hwnd = if let Some(h) = st.hwnd_shield {
+                h
+            } else {
+                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+                let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                let Ok(h) = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0x0000_0020), // WS_EX_TRANSPARENT
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    sw,
+                    sh,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                ) else {
+                    return;
+                };
+                let _ = SetLayeredWindowAttributes(h, 0, 185, LWA_ALPHA);
+                st.hwnd_shield = Some(h);
+                h
+            };
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            // Keep Victor's orb & caption pill above the shield.
+            let _ = SetWindowPos(st.hwnd_orb, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(st.hwnd_caption, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else if let Some(h) = st.hwnd_shield {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+fn current_wallpaper_path() -> Option<String> {
+    let mut buf = [0u16; 520];
+    let ok = unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr().cast(), 0) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    (!path.is_empty() && std::path::Path::new(&path).is_file()).then_some(path)
+}
+
+fn sample_wallpaper_theme() -> Option<&'static str> {
+    use std::os::windows::process::CommandExt;
+    let wp = current_wallpaper_path()?;
+    let exe = std::env::current_exe().ok()?;
+    let py = brain::bundled_python(&exe)?;
+    let script = r#"import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert('RGB').resize((32, 32))
+px = list(im.getdata())
+r = sum(p[0] for p in px) // len(px)
+g = sum(p[1] for p in px) // len(px)
+b = sum(p[2] for p in px) // len(px)
+print(f"{r},{g},{b}")
+"#;
+    let out = std::process::Command::new(py)
+        .args(["-I", "-B", "-c", script, &wp])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let mut parts = line.trim().split(',');
+    let r: u8 = parts.next()?.parse().ok()?;
+    let g: u8 = parts.next()?.parse().ok()?;
+    let b: u8 = parts.next()?.parse().ok()?;
+    Some(features::rgb_to_orb_theme(r, g, b))
+}
+
 struct AppUiState {
     settings: GuiSettings,
     settings_path: PathBuf,
@@ -522,6 +631,9 @@ struct AppUiState {
     startup_baseline_path: PathBuf,
     undo_stack: UndoStack,
     focus_session: Option<FocusSession>,
+    hwnd_shield: Option<HWND>,
+    privacy_shield_on: bool,
+    last_caption_text: std::cell::RefCell<String>,
 
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -584,8 +696,11 @@ impl AppUiState {
                 if shown.chars().count() > 68 {
                     shown = shown.chars().take(65).collect::<String>() + "...";
                 }
-                let s = HSTRING::from(shown.as_str());
-                let _ = SetWindowTextW(lbl, &s);
+                if *self.last_caption_text.borrow() != shown {
+                    *self.last_caption_text.borrow_mut() = shown.clone();
+                    let s = HSTRING::from(shown.as_str());
+                    let _ = SetWindowTextW(lbl, &s);
+                }
             }
             if !IsWindowVisible(self.hwnd_caption).as_bool() {
                 let mut rc = RECT::default();
@@ -1112,6 +1227,9 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             startup_baseline_path,
             undo_stack: UndoStack::default(),
             focus_session: None,
+            hwnd_shield: None,
+            privacy_shield_on: false,
+            last_caption_text: std::cell::RefCell::new(String::new()),
             bg_brush,
             input_brush,
             font_ui,
@@ -2939,6 +3057,25 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         sfx::play(pack, SfxCue::Done);
                         st.show_caption(&format!("Sound pack: {}", pack.as_str()));
                     }
+                    IDM_GHOST_PROTOCOL => {
+                        st.show_caption("Ghost Protocol engaged");
+                        trigger_ghost_protocol();
+                    }
+                    IDM_PRIVACY_SHIELD => {
+                        let next = !st.privacy_shield_on;
+                        ensure_privacy_shield(st, next);
+                        st.show_caption(if next { "Privacy Shield ON" } else { "Privacy Shield OFF" });
+                    }
+                    IDM_SYNC_WALLPAPER => {
+                        if let Some(theme) = sample_wallpaper_theme() {
+                            st.settings.orb_theme = theme.into();
+                            let _ = save_settings_to(&st.settings_path, &st.settings);
+                            st.show_orb();
+                            st.show_caption(&format!("Synced orb theme: {theme}"));
+                        } else {
+                            st.show_caption("Could not read wallpaper");
+                        }
+                    }
                     IDM_QUIT => {
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                         let _ = st.cmd_tx.send(GuiCommand::Quit);
@@ -2978,6 +3115,9 @@ unsafe fn show_orb_menu(host_hwnd: HWND, orb_hwnd: HWND, st: &AppUiState) {
         let _ = AppendMenuW(menu, MF_STRING, IDM_FOCUS_ARENA, w!("Focus Arena (25m Pomodoro)"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_GHOST_GUIDE, w!("Ghost Guide Mode (Point Only)"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_UNDO_LAST, w!("Undo Last Action"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_PRIVACY_SHIELD, w!("Privacy Shield (Dim Screen)"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SYNC_WALLPAPER, w!("Sync Orb to Wallpaper"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_GHOST_PROTOCOL, w!("Ghost Protocol (Lock PC)"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_MEMORY, w!("Memory && Routines..."));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_DOOM, w!("Sound Pack: Doom"));
@@ -3298,6 +3438,82 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
         st.last_request = Some(text.clone());
         st.last_reply.clear();
         st.push_log(&format!("You: {text}"));
+
+        // Command Chaining ("open chrome and search google for rust then snap left and set a 30 min timer")
+        let chain = features::split_command_chain(&text);
+        if !chain.is_empty() {
+            let local_hits = chain
+                .iter()
+                .filter(|step| {
+                    features::parse_fast_local(step).is_some()
+                        || features::parse_browser_action(step).is_some()
+                        || features::parse_window_manager(step).is_some()
+                        || features::parse_timer_command(step).is_some()
+                        || features::is_telemetry_query(step)
+                        || features::is_ghost_protocol(step)
+                })
+                .count();
+            if local_hits >= 2 {
+                for step in &chain {
+                    execute_command_text(st, step.clone());
+                }
+                let msg = format!("Ran {} chained actions (0 API calls)", chain.len());
+                st.orb_mood = OrbMood::Success;
+                st.show_orb();
+                st.show_caption(&msg);
+                st.push_log(&msg);
+                return;
+            }
+        }
+        execute_command_text(st, text);
+    }
+}
+
+fn execute_command_text(st: &mut AppUiState, text: String) {
+    unsafe {
+        // Ghost Protocol / Stealth Lock (<100 ms, 0 API calls)
+        if features::is_ghost_protocol(&text) {
+            st.show_caption("Ghost Protocol engaged");
+            trigger_ghost_protocol();
+            return;
+        }
+
+        // Screen Privacy Shield (Shoulder-Surf dim overlay)
+        let norm_shield = text.trim().to_ascii_lowercase();
+        if matches!(
+            norm_shield.as_str(),
+            "privacy shield" | "shoulder surf shield" | "privacy mode" | "shield on" | "enable privacy shield"
+        ) {
+            ensure_privacy_shield(st, true);
+            st.show_caption("Privacy Shield ON");
+            st.push_log("Privacy Shield ON");
+            return;
+        }
+        if matches!(
+            norm_shield.as_str(),
+            "shield off" | "disable privacy shield" | "privacy shield off" | "privacy off"
+        ) {
+            ensure_privacy_shield(st, false);
+            st.show_caption("Privacy Shield OFF");
+            st.push_log("Privacy Shield OFF");
+            return;
+        }
+
+        // Live Wallpaper / Orb Theme Sync
+        if matches!(
+            norm_shield.as_str(),
+            "sync wallpaper theme" | "match wallpaper" | "wallpaper theme" | "sync theme" | "sync orb to wallpaper"
+        ) {
+            if let Some(theme) = sample_wallpaper_theme() {
+                st.settings.orb_theme = theme.into();
+                let _ = save_settings_to(&st.settings_path, &st.settings);
+                st.show_orb();
+                st.show_caption(&format!("Synced orb theme: {theme}"));
+            } else {
+                st.show_caption("Could not read wallpaper");
+            }
+            return;
+        }
 
         // Local memory & one-phrase routines (<1 ms, 0 AI tokens)
         if st.settings.memory_enabled
