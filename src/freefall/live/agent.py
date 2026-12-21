@@ -53,7 +53,7 @@ Tools:
     open "App"         click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   To open an app or URL directly, run `open "App name"` or `open "https://..."` (for example `open "WhatsApp"`, `open "Google Chrome"`) instead of clicking menus.
-  {"Windows shortcuts you can pass to `press`: `press win+up` (maximize window), `press win+down` (minimize/restore), `press ctrl+f` (find/search in app), `press ctrl+l` (browser address bar), `press alt+tab` (switch window)." if sys.platform == "win32" else ""}
+  {"Windows shortcuts you can pass to `press`: `press volumeup`, `press volumedown`, `press mute`, `press mediaplaypause`, `press medianext`, `press mediaprev`, `press win+up` (maximize window), `press win+down` (minimize/restore), `press win+d` (show desktop), `press ctrl+f` (find/search in app), `press ctrl+l` (browser address bar), `press alt+tab` (switch window). You DO have real system volume/media control via `act`!" if sys.platform == "win32" else ""}
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To type into a focused field, run `type "text"` directly (plus `press enter` to submit/send). Otherwise click @"the field" first, then `type "text"`.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -63,6 +63,7 @@ Tools:
     circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
     answer "a written answer with details"    clear
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
+- system_info(): read live hardware telemetry (RAM used/total/%, battery %, charging state, and platform). Use this whenever the user asks about RAM, memory, battery, or PC health — never claim you lack permissions.
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
@@ -117,6 +118,11 @@ TOOLS = [
             },
             "required": ["lines"],
         },
+    ),
+    ToolSpec(
+        "system_info",
+        "Read live PC hardware telemetry (RAM used/total/%, battery %, charging state, platform).",
+        {"type": "object", "properties": {}},
     ),
     ToolSpec(
         "task",
@@ -578,6 +584,7 @@ class LiveAgent:
             "find": self.tool_find,
             "check": self.tool_check,
             "say": self.tool_say,
+            "system_info": self.tool_system_info,
             "task": self.tool_task,
             "draw": self.tool_draw,
         }.get(ev.name)
@@ -620,6 +627,49 @@ class LiveAgent:
         key = f"t{len(self.refs) + 1}"
         self.refs[key] = found
         return key
+
+    async def tool_system_info(self) -> dict:
+        if sys.platform != "win32":
+            return {"ok": True, "platform": sys.platform}
+        import ctypes
+        from ctypes import wintypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        class _POWERSTATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", wintypes.DWORD),
+                ("BatteryFullLifeTime", wintypes.DWORD),
+            ]
+
+        out: dict[str, Any] = {"ok": True, "platform": "windows"}
+        mem = _MEMORYSTATUSEX()
+        mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+            total_gb = round(mem.ullTotalPhys / (1024**3), 1)
+            used_gb = round((mem.ullTotalPhys - mem.ullAvailPhys) / (1024**3), 1)
+            out.update({"ram_percent": int(mem.dwMemoryLoad), "ram_used_gb": used_gb, "ram_total_gb": total_gb})
+        pwr = _POWERSTATUS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(pwr)):
+            if pwr.BatteryLifePercent <= 100:
+                out["battery_percent"] = int(pwr.BatteryLifePercent)
+                out["charging"] = bool(pwr.ACLineStatus == 1)
+        return out
 
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
