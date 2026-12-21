@@ -160,6 +160,8 @@ pub struct GuiSettings {
     pub voice_personality: String,
     #[serde(default = "default_voice_name")]
     pub voice_name: String,
+    #[serde(default = "default_sound_pack")]
+    pub sound_pack: String,
     #[serde(default)]
     pub api_base_url: String,
 }
@@ -181,6 +183,9 @@ fn default_voice_personality() -> String {
 }
 fn default_voice_name() -> String {
     "Charon".into()
+}
+fn default_sound_pack() -> String {
+    "doom".into()
 }
 
 pub const ORB_THEMES: &[(&str, (u8, u8, u8))] = &[
@@ -369,6 +374,7 @@ impl Default for GuiSettings {
             excluded_apps: Vec::new(),
             voice_personality: default_voice_personality(),
             voice_name: default_voice_name(),
+            sound_pack: default_sound_pack(),
             api_base_url: String::new(),
         }
     }

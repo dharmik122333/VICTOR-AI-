@@ -63,6 +63,7 @@ use crate::clip_sync::{self, ClipSyncConfig};
 use crate::defense;
 use crate::doc_index::{self, DocIndex};
 use crate::features::{self, BrowserAction, DocSearchCmd, FastLocalAction, TimerAction, WindowAction};
+use crate::focus::{self, FocusCommand, FocusSession};
 use crate::gui::{
     ConfirmPrompt, GuiCommand, GuiEvent, GuiSessionBridge, GuiSettings, HistoryItem, LIVE_PRESETS, OrbMood,
     PLANNER_PRESETS, STT_PRESETS, api_key_env_for_provider, append_history_to, brain_config_path,
@@ -72,6 +73,8 @@ use crate::gui::{
 use crate::habits::{self, HabitsFile};
 use crate::macros::{self, MacroCommand, MacroStore};
 use crate::memory::{self, MemoryAction, MemoryFile, RoutineStep};
+use crate::sfx::{self, SfxCue, SoundPack};
+use crate::undo::{self, UndoAction, UndoStack};
 use crate::voice_gate::{self, VoiceGate};
 use crate::win;
 use crate::win::audio::{WinAudio, global_mic_level};
@@ -168,6 +171,14 @@ const IDM_DROP_EXPLAIN: usize = 2025;
 const IDM_DROP_EXTRACT: usize = 2026;
 const IDM_DROP_OPEN: usize = 2027;
 const IDM_DROP_COPY_PATH: usize = 2028;
+const IDM_ERROR_SNIPER: usize = 2029;
+const IDM_FOCUS_ARENA: usize = 2030;
+const IDM_UNDO_LAST: usize = 2031;
+const IDM_GHOST_GUIDE: usize = 2032;
+const IDM_SFX_DOOM: usize = 2033;
+const IDM_SFX_ARC: usize = 2034;
+const IDM_SFX_MINIMAL: usize = 2035;
+const IDM_SFX_OFF: usize = 2036;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
@@ -509,6 +520,8 @@ struct AppUiState {
     clip_sync_path: PathBuf,
     layouts_path: PathBuf,
     startup_baseline_path: PathBuf,
+    undo_stack: UndoStack,
+    focus_session: Option<FocusSession>,
 
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -1097,6 +1110,8 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             clip_sync_path,
             layouts_path,
             startup_baseline_path,
+            undo_stack: UndoStack::default(),
+            focus_session: None,
             bg_brush,
             input_brush,
             font_ui,
@@ -2832,6 +2847,98 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                             st.show_caption("Copied file path");
                         }
                     }
+                    IDM_ERROR_SNIPER => {
+                        st.orb_mood = OrbMood::Warning;
+                        st.show_orb();
+                        sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Warning);
+                        st.show_caption("Error Sniper scanning screen...");
+                        let _ = st.cmd_tx.send(GuiCommand::Submit {
+                            text: "Look at the screen. Identify the exact error, warning, crash popup, or traceback and give the shortest direct fix.".into(),
+                            mode: Mode::DryRun,
+                            private_app: st.settings.private_app.clone(),
+                        });
+                    }
+                    IDM_FOCUS_ARENA => {
+                        let fg = GetForegroundWindow();
+                        let mut rc = RECT::default();
+                        let _ = GetWindowRect(fg, &mut rc);
+                        st.focus_session = Some(FocusSession {
+                            label: "Focus".into(),
+                            saved_hwnd: fg.0 as isize,
+                            saved_rect: [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top],
+                        });
+                        st.undo_stack.push(UndoAction::FocusExit {
+                            hwnd_raw: fg.0 as isize,
+                            left: rc.left,
+                            top: rc.top,
+                            width: rc.right - rc.left,
+                            height: rc.bottom - rc.top,
+                        });
+                        st.timers.push(ActiveTimer {
+                            label: "Focus Arena".into(),
+                            deadline: Instant::now() + Duration::from_secs(25 * 60),
+                            kind: ActiveTimerKind::Timer,
+                        });
+                        apply_window_action_win32(fg, &WindowAction::SplitLeft70);
+                        sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Wake);
+                        st.orb_mood = OrbMood::Executing;
+                        st.show_orb();
+                        st.show_caption("Focus Arena ON · 25:00");
+                    }
+                    IDM_GHOST_GUIDE => {
+                        st.settings.mode = "guide".into();
+                        st.settings.drawings_visible = true;
+                        let _ = st.cmd_tx.send(GuiCommand::SetDrawVisible(true));
+                        st.send_session_config();
+                        sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Wake);
+                        st.orb_mood = OrbMood::Listening;
+                        st.show_orb();
+                        st.show_caption("Ghost Guide ON — I'll point, never click");
+                    }
+                    IDM_UNDO_LAST => {
+                        if let Some(act) = st.undo_stack.pop() {
+                            match act {
+                                UndoAction::WindowRect { hwnd_raw, left, top, width, height }
+                                | UndoAction::FocusExit { hwnd_raw, left, top, width, height } => {
+                                    let _ = SetWindowPos(HWND(hwnd_raw as _), None, left, top, width.max(200), height.max(120), SWP_NOZORDER);
+                                    st.focus_session = None;
+                                    st.show_caption("Undid window change");
+                                }
+                                UndoAction::TabClosed => {
+                                    let cmd_raw = st.hwnd_cmd.0 as isize;
+                                    thread::spawn(move || {
+                                        thread::sleep(Duration::from_millis(80));
+                                        send_key_chord_now("ctrl+shift+t");
+                                        let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                                    });
+                                    st.show_caption("Reopened closed tab");
+                                }
+                                UndoAction::ClipboardText(prev) => {
+                                    use std::os::windows::process::CommandExt;
+                                    let _ = std::process::Command::new("powershell")
+                                        .args(["-NoProfile", "-Command", &format!("Set-Clipboard -Value '{}'", prev.replace('\'', "''"))])
+                                        .creation_flags(0x0800_0000)
+                                        .spawn();
+                                    st.show_caption("Restored previous clipboard");
+                                }
+                            }
+                            sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Undo);
+                        } else {
+                            st.show_caption("Nothing to undo");
+                        }
+                    }
+                    IDM_SFX_DOOM | IDM_SFX_ARC | IDM_SFX_MINIMAL | IDM_SFX_OFF => {
+                        let pack = match id {
+                            IDM_SFX_ARC => SoundPack::Arc,
+                            IDM_SFX_MINIMAL => SoundPack::Minimal,
+                            IDM_SFX_OFF => SoundPack::Off,
+                            _ => SoundPack::Doom,
+                        };
+                        st.settings.sound_pack = pack.as_str().into();
+                        let _ = save_settings_to(&st.settings_path, &st.settings);
+                        sfx::play(pack, SfxCue::Done);
+                        st.show_caption(&format!("Sound pack: {}", pack.as_str()));
+                    }
                     IDM_QUIT => {
                         let _ = st.cmd_tx.send(GuiCommand::StopAll);
                         let _ = st.cmd_tx.send(GuiCommand::Quit);
@@ -2867,7 +2974,16 @@ unsafe fn show_orb_menu(host_hwnd: HWND, orb_hwnd: HWND, st: &AppUiState) {
         );
         let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("API Settings && Setup..."));
         let _ = AppendMenuW(menu, MF_STRING, IDM_CLIPBOARD_SUM, w!("Clipboard AI: Summarize"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_ERROR_SNIPER, w!("Error Sniper (Explain Error)"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_FOCUS_ARENA, w!("Focus Arena (25m Pomodoro)"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_GHOST_GUIDE, w!("Ghost Guide Mode (Point Only)"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_UNDO_LAST, w!("Undo Last Action"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_MEMORY, w!("Memory && Routines..."));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_DOOM, w!("Sound Pack: Doom"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_ARC, w!("Sound Pack: Arc"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_MINIMAL, w!("Sound Pack: Minimal"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SFX_OFF, w!("Sound Pack: Mute"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_UPLOAD_LOGO, w!("Upload Custom Logo..."));
         let _ = AppendMenuW(menu, MF_STRING, IDM_THEME_DOOM, w!("Theme: Doom Emerald"));
@@ -3227,6 +3343,151 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
             return;
         }
 
+        // Time Machine Action Undo (0 API calls)
+        if undo::is_undo_command(&text) {
+            if let Some(act) = st.undo_stack.pop() {
+                match act {
+                    UndoAction::WindowRect { hwnd_raw, left, top, width, height }
+                    | UndoAction::FocusExit { hwnd_raw, left, top, width, height } => {
+                        let _ = SetWindowPos(HWND(hwnd_raw as _), None, left, top, width.max(200), height.max(120), SWP_NOZORDER);
+                        st.focus_session = None;
+                        st.show_caption("Undid window change");
+                    }
+                    UndoAction::TabClosed => {
+                        let cmd_raw = st.hwnd_cmd.0 as isize;
+                        let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(80));
+                            send_key_chord_now("ctrl+shift+t");
+                            let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                        });
+                        st.show_caption("Reopened closed tab");
+                    }
+                    UndoAction::ClipboardText(prev) => {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("powershell")
+                            .args(["-NoProfile", "-Command", &format!("Set-Clipboard -Value '{}'", prev.replace('\'', "''"))])
+                            .creation_flags(0x0800_0000)
+                            .spawn();
+                        st.show_caption("Restored previous clipboard");
+                    }
+                }
+                sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Undo);
+            } else {
+                st.show_caption("Nothing to undo");
+            }
+            return;
+        }
+
+        // Ghost Guide Mode (safe point-only overlay mode)
+        let norm_quick = text.trim().to_ascii_lowercase();
+        if matches!(norm_quick.as_str(), "ghost guide" | "guide mode" | "switch to guide mode") {
+            st.settings.mode = "guide".into();
+            st.settings.drawings_visible = true;
+            let _ = st.cmd_tx.send(GuiCommand::SetDrawVisible(true));
+            st.send_session_config();
+            sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Wake);
+            st.orb_mood = OrbMood::Listening;
+            st.show_orb();
+            st.show_caption("Ghost Guide ON — I'll point, never click");
+            st.push_log("switched to Ghost Guide mode");
+            return;
+        }
+
+        // Live Screen Error Sniper
+        if matches!(
+            norm_quick.as_str(),
+            "error sniper" | "fix this error" | "explain this error" | "what is this error" | "diagnose error"
+        ) {
+            st.orb_mood = OrbMood::Warning;
+            st.show_orb();
+            sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Warning);
+            st.show_caption("Error Sniper scanning screen...");
+            let _ = st.cmd_tx.send(GuiCommand::Submit {
+                text: "Look at the screen. Identify the exact error, warning, crash popup, or traceback and give the shortest direct fix.".into(),
+                mode: Mode::DryRun,
+                private_app: st.settings.private_app.clone(),
+            });
+            return;
+        }
+
+        // Focus Arena / Doom Mode (split-screen + 25m Pomodoro + restore)
+        if let Some(fc) = focus::parse_focus_command(&text) {
+            match fc {
+                FocusCommand::Enter { label, minutes } => {
+                    let fg = GetForegroundWindow();
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(fg, &mut rc);
+                    st.focus_session = Some(FocusSession {
+                        label: label.clone(),
+                        saved_hwnd: fg.0 as isize,
+                        saved_rect: [rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top],
+                    });
+                    st.undo_stack.push(UndoAction::FocusExit {
+                        hwnd_raw: fg.0 as isize,
+                        left: rc.left,
+                        top: rc.top,
+                        width: rc.right - rc.left,
+                        height: rc.bottom - rc.top,
+                    });
+                    st.timers.push(ActiveTimer {
+                        label: format!("{label} Arena"),
+                        deadline: Instant::now() + Duration::from_secs(minutes * 60),
+                        kind: ActiveTimerKind::Timer,
+                    });
+                    let cmd_raw = st.hwnd_cmd.0 as isize;
+                    let fg_raw = fg.0 as isize;
+                    let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(80));
+                        apply_window_action_win32(HWND(fg_raw as _), &WindowAction::SplitLeft70);
+                        let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                    });
+                    sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Wake);
+                    st.orb_mood = OrbMood::Executing;
+                    st.show_orb();
+                    st.show_caption(&format!("Focus Arena ({label}) · {minutes}:00"));
+                    st.push_log(&format!("Focus Arena started: {label} ({minutes}m)"));
+                }
+                FocusCommand::Exit => {
+                    if let Some(sess) = st.focus_session.take() {
+                        let [x, y, w, h] = sess.saved_rect;
+                        let _ = SetWindowPos(HWND(sess.saved_hwnd as _), None, x, y, w.max(200), h.max(120), SWP_NOZORDER);
+                    }
+                    st.timers.retain(|t| !t.label.ends_with("Arena"));
+                    sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Done);
+                    st.orb_mood = OrbMood::Success;
+                    st.show_orb();
+                    st.show_caption("Exited Focus Arena");
+                    st.push_log("Focus Arena exited");
+                }
+            }
+            return;
+        }
+
+        // Sound Pack commands
+        if let Some(pack_name) = norm_quick.strip_prefix("sound pack ") {
+            let pack = SoundPack::parse(pack_name);
+            st.settings.sound_pack = pack.as_str().into();
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            sfx::play(pack, SfxCue::Done);
+            st.show_caption(&format!("Sound pack: {}", pack.as_str()));
+            return;
+        }
+        if matches!(norm_quick.as_str(), "mute sounds" | "sounds off") {
+            st.settings.sound_pack = "off".into();
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            st.show_caption("UI sounds muted");
+            return;
+        }
+        if matches!(norm_quick.as_str(), "unmute sounds" | "sounds on") {
+            st.settings.sound_pack = "doom".into();
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            sfx::play(SoundPack::Doom, SfxCue::Done);
+            st.show_caption("UI sounds ON (doom)");
+            return;
+        }
+
         // Predictive App Launch confirmation ("yes" / "open it" within 25 s)
         let norm_low = text.trim().to_ascii_lowercase();
         if matches!(norm_low.as_str(), "yes" | "open it" | "yes open it" | "do it")
@@ -3522,6 +3783,9 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
                     st.push_log(&format!("browser open: {url}"));
                 }
                 BrowserAction::KeyChord(chord) => {
+                    if chord == "ctrl+w" {
+                        st.undo_stack.push(UndoAction::TabClosed);
+                    }
                     let cmd_raw = st.hwnd_cmd.0 as isize;
                     let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
                     thread::spawn(move || {
@@ -3586,6 +3850,16 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
                 | WindowAction::SplitRight30
                 | WindowAction::Maximize
                 | WindowAction::NextMonitor => {
+                    let fg = GetForegroundWindow();
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(fg, &mut rc);
+                    st.undo_stack.push(UndoAction::WindowRect {
+                        hwnd_raw: fg.0 as isize,
+                        left: rc.left,
+                        top: rc.top,
+                        width: rc.right - rc.left,
+                        height: rc.bottom - rc.top,
+                    });
                     let cmd_raw = st.hwnd_cmd.0 as isize;
                     let wa_bg = wa.clone();
                     let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);

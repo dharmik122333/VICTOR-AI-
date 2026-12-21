@@ -27,6 +27,7 @@ pub mod clip_sync;
 pub mod defense;
 pub mod doc_index;
 pub mod features;
+pub mod focus;
 pub mod frame;
 pub mod gui;
 pub mod habits;
@@ -35,7 +36,9 @@ pub mod keys;
 pub mod macros;
 pub mod memory;
 pub mod overlay;
+pub mod sfx;
 pub mod uia;
+pub mod undo;
 pub mod voice_gate;
 pub mod winlist;
 

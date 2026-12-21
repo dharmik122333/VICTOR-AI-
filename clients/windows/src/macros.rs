@@ -51,13 +51,19 @@ pub fn parse_macro_command(text: &str) -> Option<MacroCommand> {
     }
     let s = s.trim_end_matches(['.', '!', '?']).trim();
 
-    if let Some(name) = s.strip_prefix("start recording macro ") {
+    if matches!(s, "watch me do this" | "watch this" | "start watching") {
+        return Some(MacroCommand::StartRecording("watched workflow".to_string()));
+    }
+    if let Some(name) = s
+        .strip_prefix("start recording macro ")
+        .or_else(|| s.strip_prefix("watch and learn "))
+    {
         let k = name.trim();
         if !k.is_empty() {
             return Some(MacroCommand::StartRecording(k.to_string()));
         }
     }
-    if matches!(s, "stop recording" | "stop recording macro" | "save macro") {
+    if matches!(s, "stop recording" | "stop recording macro" | "save macro" | "done watching" | "stop watching") {
         return Some(MacroCommand::StopRecording);
     }
     if let Some(name) = s.strip_prefix("run macro ").or_else(|| s.strip_prefix("play macro ")) {
