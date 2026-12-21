@@ -410,6 +410,7 @@ struct AppUiState {
     hwnd_caption: HWND,
 
     orb_phase: u32,
+    orb_timer_ms: std::cell::Cell<u32>,
     orb_user_speaking: bool,
     orb_model_speaking: bool,
     orb_mood: OrbMood,
@@ -480,11 +481,6 @@ impl AppUiState {
             return;
         }
         unsafe {
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(self.hwnd_orb, &mut rc);
-            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-            let x = (rc.left + ORB_SIZE / 2 - CAPTION_W / 2).clamp(12, (sw - CAPTION_W - 12).max(12));
-            let y = rc.bottom + 6;
             if let Ok(lbl) = GetDlgItem(Some(self.hwnd_caption), IDC_CAPTION_TEXT as i32) {
                 let mut shown = trimmed.to_string();
                 if shown.chars().count() > 68 {
@@ -493,16 +489,23 @@ impl AppUiState {
                 let s = HSTRING::from(shown.as_str());
                 let _ = SetWindowTextW(lbl, &s);
             }
-            let _ = SetWindowPos(
-                self.hwnd_caption,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                CAPTION_W,
-                CAPTION_H,
-                SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(self.hwnd_caption, SW_SHOWNA);
+            if !IsWindowVisible(self.hwnd_caption).as_bool() {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(self.hwnd_orb, &mut rc);
+                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+                let x = (rc.left + ORB_SIZE / 2 - CAPTION_W / 2).clamp(12, (sw - CAPTION_W - 12).max(12));
+                let y = rc.bottom + 6;
+                let _ = SetWindowPos(
+                    self.hwnd_caption,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    CAPTION_W,
+                    CAPTION_H,
+                    SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.hwnd_caption, SW_SHOWNA);
+            }
             let _ = SetTimer(Some(self.hwnd_caption), CAPTION_HIDE_TIMER, 3500, None);
         }
     }
@@ -510,22 +513,32 @@ impl AppUiState {
     fn show_orb(&self) {
         render_orb_layered(self);
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd_orb,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                ORB_SIZE,
-                ORB_SIZE,
-                SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            if !IsWindowVisible(self.hwnd_orb).as_bool() {
+                let _ = SetWindowPos(
+                    self.hwnd_orb,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    ORB_SIZE,
+                    ORB_SIZE,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
             let active_speak = self.orb_model_speaking || self.orb_user_speaking || self.mic_holding;
-            if active_speak {
-                let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 75, None);
+            let want_ms = if active_speak {
+                100
             } else if self.live_on || self.settings.auto_wake_on_speech {
-                let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, 140, None);
+                200
             } else {
-                let _ = KillTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER);
+                0
+            };
+            if self.orb_timer_ms.get() != want_ms {
+                self.orb_timer_ms.set(want_ms);
+                if want_ms == 0 {
+                    let _ = KillTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER);
+                } else {
+                    let _ = SetTimer(Some(self.hwnd_orb), ORB_PULSE_TIMER, want_ms, None);
+                }
             }
         }
     }
@@ -552,7 +565,7 @@ impl AppUiState {
             self.set_status_only(self.status_text.as_str());
             if let Ok(edit) = GetDlgItem(Some(self.hwnd_cmd), IDC_LOG_VIEW as i32) {
                 let len = GetWindowTextLengthW(edit);
-                if len > 14_000 {
+                if len > 10_000 {
                     let mut cur = vec![0u16; (len as usize) + 1];
                     GetWindowTextW(edit, &mut cur);
                     let prev = String::from_utf16_lossy(&cur[..len as usize]);
@@ -956,6 +969,7 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             hwnd_orb,
             hwnd_caption,
             orb_phase: 0,
+            orb_timer_ms: std::cell::Cell::new(0),
             orb_user_speaking: false,
             orb_model_speaking: false,
             orb_mood: OrbMood::Idle,
@@ -3178,10 +3192,13 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
                     st.push_log(&format!("browser open: {url}"));
                 }
                 BrowserAction::KeyChord(chord) => {
+                    let cmd_raw = st.hwnd_cmd.0 as isize;
                     let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
-                    std::thread::sleep(Duration::from_millis(90));
-                    send_key_chord_now(chord);
-                    let _ = ShowWindow(st.hwnd_cmd, SW_SHOWNA);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(80));
+                        send_key_chord_now(chord);
+                        let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                    });
                     st.show_caption(&format!("Browser: {chord}"));
                     st.push_log(&format!("browser chord: {chord}"));
                 }
@@ -3193,13 +3210,16 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
 
         // Smart Window Manager (instant local Win32)
         if let Some(wa) = features::parse_window_manager(&text) {
+            let cmd_raw = st.hwnd_cmd.0 as isize;
             let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
-            std::thread::sleep(Duration::from_millis(90));
-            match wa {
-                WindowAction::MinimizeAll => send_key_chord_now("win+d"),
-                WindowAction::SnapActive(chord) => send_key_chord_now(chord),
-            }
-            let _ = ShowWindow(st.hwnd_cmd, SW_SHOWNA);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(80));
+                match wa {
+                    WindowAction::MinimizeAll => send_key_chord_now("win+d"),
+                    WindowAction::SnapActive(chord) => send_key_chord_now(chord),
+                }
+                let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+            });
             st.orb_mood = OrbMood::Success;
             st.show_orb();
             st.show_caption("Window arranged");
@@ -3273,14 +3293,18 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
                     }
                 }
                 FastLocalAction::TypeText(body) => {
+                    let cmd_raw = st.hwnd_cmd.0 as isize;
+                    let char_count = body.chars().count();
                     let _ = ShowWindow(st.hwnd_cmd, SW_HIDE);
-                    std::thread::sleep(Duration::from_millis(90));
-                    send_unicode_text_now(&body);
-                    let _ = ShowWindow(st.hwnd_cmd, SW_SHOWNA);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(80));
+                        send_unicode_text_now(&body);
+                        let _ = ShowWindow(HWND(cmd_raw as _), SW_SHOWNA);
+                    });
                     st.orb_mood = OrbMood::Success;
                     st.show_orb();
                     st.show_caption("Typed text");
-                    st.push_log(&format!("fast type: {} chars", body.chars().count()));
+                    st.push_log(&format!("fast type: {char_count} chars"));
                     return;
                 }
             }
@@ -3777,7 +3801,7 @@ fn run_session_worker(
                 need_reconnect = true;
                 continue;
             }
-            let pump_ms = if c.live_on() || c.mic_active() { 4 } else { 6 };
+            let pump_ms = if c.live_on() || c.mic_active() { 8 } else { 16 };
             if let Err(e) = c.pump_drain(Duration::from_millis(pump_ms)) {
                 notify(GuiEvent::Status(format!("session closed: {e}")));
                 need_reconnect = true;
@@ -3786,11 +3810,11 @@ fn run_session_worker(
             let cmd_ran = c.results.len() != prev_results;
             prev_results = c.results.len();
             let frame_interval = if c.live_on() {
-                Duration::from_millis(500)
+                Duration::from_millis(1000)
             } else {
-                Duration::from_millis(900)
+                Duration::from_millis(1500)
             };
-            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(80)) || last_frame.elapsed() >= frame_interval
+            if (cmd_ran && last_frame.elapsed() >= Duration::from_millis(120)) || last_frame.elapsed() >= frame_interval
             {
                 let _ = c.capture_once();
                 last_frame = Instant::now();
