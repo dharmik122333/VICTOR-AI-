@@ -13,9 +13,9 @@ jobs:
   build-and-sign-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -58,7 +58,7 @@ jobs:
           Write-Host "SHA256: $hash"
 
       - name: Upload build artifact (for SignPath / inspection)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Victor-AI-Windows-x64
           path: |
