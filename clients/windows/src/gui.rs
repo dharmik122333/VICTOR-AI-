@@ -136,6 +136,8 @@ pub struct GuiSettings {
     pub auto_wake_on_speech: bool,
     #[serde(default = "default_true")]
     pub main_voice_only: bool,
+    #[serde(default)]
+    pub voice_preview_enabled: bool,
     #[serde(default = "default_app_name")]
     pub app_name: String,
     #[serde(default)]
@@ -367,6 +369,7 @@ impl Default for GuiSettings {
             launch_at_startup: false,
             auto_wake_on_speech: false,
             main_voice_only: true,
+            voice_preview_enabled: false,
             app_name: default_app_name(),
             custom_logo_path: None,
             orb_theme: default_orb_theme(),

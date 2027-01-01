@@ -60,6 +60,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::brain;
 use crate::clip_sync::{self, ClipSyncConfig};
+use crate::context_reminders::{self, ContextReminderCommand, ContextRemindersFile, ContextWatcher};
 use crate::defense;
 use crate::doc_index::{self, DocIndex};
 use crate::features::{self, BrowserAction, DocSearchCmd, FastLocalAction, TimerAction, WindowAction};
@@ -73,11 +74,12 @@ use crate::gui::{
 use crate::habits::{self, HabitsFile};
 use crate::macros::{self, MacroCommand, MacroStore};
 use crate::memory::{self, MemoryAction, MemoryFile, RoutineStep};
+use crate::scenes::{self, SceneApp, SceneAudioSetting, SceneCommand, ScenesFile, WorkspaceScene};
 use crate::sfx::{self, SfxCue, SoundPack};
 use crate::undo::{self, UndoAction, UndoStack};
 use crate::voice_gate::{self, VoiceGate};
 use crate::win;
-use crate::win::audio::{WinAudio, global_mic_level};
+use crate::win::audio::{WinAudio, global_mic_level, set_main_voice_gate};
 use crate::win::launcher::WinLauncher;
 use crate::win::monitor::Monitor;
 use crate::win::overlay::WinOverlayWindow;
@@ -188,6 +190,12 @@ const IDM_ELEM_WATER: usize = 2042;
 const IDM_ELEM_LIGHTNING: usize = 2043;
 const IDM_ELEM_WIND: usize = 2044;
 const IDM_ELEM_EARTH: usize = 2045;
+const IDM_SCENES: usize = 2046;
+const IDM_CONTEXT_REMINDERS: usize = 2047;
+const IDM_VOICE_PREVIEW_TOGGLE: usize = 2048;
+const IDC_VP_EDIT: isize = 1401;
+const IDC_VP_CONFIRM: isize = 1402;
+const IDC_VP_CANCEL: isize = 1403;
 
 // Standard Win32 style constants (avoid submodule import differences)
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
@@ -578,6 +586,238 @@ print(f"{r},{g},{b}")
     Some(features::rgb_to_orb_theme(r, g, b))
 }
 
+fn write_remote_status(path: &std::path::Path, status: &str, title: &str) {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let payload = serde_json::json!({
+        "status": status,
+        "title": title,
+        "updated_at_ms": ms,
+    });
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, payload.to_string());
+}
+
+fn foreground_exe_name(hwnd: HWND) -> String {
+    let pid = probe::pid_of(hwnd);
+    if pid == 0 {
+        return String::new();
+    }
+    probe::image_path(pid)
+        .and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_default()
+}
+
+fn restore_scene_best_effort(st: &mut AppUiState, name: &str) {
+    let Some(scene) = st.scenes.get(name).cloned() else {
+        st.show_caption(&format!("Scene '{name}' not found"));
+        st.push_log(&format!("scene restore failed: '{name}' not found"));
+        return;
+    };
+    let mut launcher = WinLauncher;
+    let mut ok_count = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for app in &scene.apps {
+        match launcher.open_target(&app.target) {
+            Ok(()) => {
+                ok_count += 1;
+                if let Some(rect) = &app.rect {
+                    let needle = app
+                        .window_match
+                        .clone()
+                        .unwrap_or_else(|| app.target.clone())
+                        .to_ascii_lowercase();
+                    let rx = rect.x;
+                    let ry = rect.y;
+                    let rw = rect.w;
+                    let rh = rect.h;
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(650));
+                        for (wh, info) in probe::windows() {
+                            let h = HWND(wh as _);
+                            let title = unsafe { get_window_text_string(h) }.to_ascii_lowercase();
+                            let exe = probe::image_path(info.owner.pid)
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            if title.contains(&needle) || exe.contains(&needle) {
+                                unsafe {
+                                    let _ = SetWindowPos(h, None, rx, ry, rw, rh, SWP_NOZORDER);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+            Err(e) => failures.push(format!("{}: {e}", app.target)),
+        }
+    }
+    if let Some(audio) = scene.audio {
+        match audio {
+            SceneAudioSetting::Mute => send_key_chord_now("mute"),
+            SceneAudioSetting::Unmute => {
+                // vol_up + vol_down reliably clears mute without changing volume level.
+                send_key_chord_now("volumeup");
+                send_key_chord_now("volumedown");
+            }
+        }
+    }
+    let summary = if failures.is_empty() {
+        format!("Scene '{}' restored ({ok_count} app(s))", scene.name)
+    } else {
+        format!(
+            "Scene '{}' partial ({ok_count} ok, {} failed)",
+            scene.name,
+            failures.len()
+        )
+    };
+    for f in failures {
+        st.push_log(&format!("scene warning: {f}"));
+    }
+    st.orb_mood = OrbMood::Success;
+    st.show_orb();
+    st.show_caption(&summary);
+    st.push_log(&summary);
+    write_remote_status(&st.remote_status_path, "idle", &summary);
+}
+
+unsafe extern "system" fn voice_preview_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppUiState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), false)
+            }
+            WM_CTLCOLOREDIT => dark_ctl_colors(st, windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), true),
+            WM_DRAWITEM => draw_victor_button(st, lparam),
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as isize;
+                if id == IDC_VP_CONFIRM {
+                    let edited = GetDlgItem(Some(hwnd), IDC_VP_EDIT as i32)
+                        .map(|h| get_window_text_string(h).trim().to_string())
+                        .unwrap_or_default();
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    if edited.is_empty() {
+                        st.show_caption("Voice preview empty — cancelled");
+                        st.push_log("voice preview: empty transcript, nothing run");
+                    } else {
+                        execute_command_text(st, edited);
+                    }
+                } else if id == IDC_VP_CANCEL {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    st.show_caption("Voice action cancelled");
+                    st.push_log("voice preview: cancelled by user");
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn show_voice_preview(st: &mut AppUiState, transcript: &str) {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        st.show_caption("Voice recognition returned empty text");
+        st.push_log("voice preview: empty/failed recognition");
+        return;
+    }
+    unsafe {
+        if st.hwnd_voice_preview.is_none() {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(voice_preview_proc),
+                hInstance: hinst.into(),
+                hbrBackground: st.bg_brush,
+                lpszClassName: w!("FreefallVoicePreviewWnd"),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&cls);
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                w!("FreefallVoicePreviewWnd"),
+                w!("Voice Preview — Confirm Action"),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                (sw - 440) / 2,
+                128,
+                440,
+                148,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            ) else {
+                return;
+            };
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, st as *mut AppUiState as isize);
+            let _ = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                14,
+                14,
+                396,
+                32,
+                Some(hwnd),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_VP_EDIT as _)),
+                Some(hinst.into()),
+                None,
+            );
+            let _ = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("Confirm (Run)"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW_U32),
+                190,
+                60,
+                116,
+                32,
+                Some(hwnd),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_VP_CONFIRM as _)),
+                Some(hinst.into()),
+                None,
+            );
+            let _ = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("Cancel"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW_U32),
+                316,
+                60,
+                94,
+                32,
+                Some(hwnd),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_VP_CANCEL as _)),
+                Some(hinst.into()),
+                None,
+            );
+            st.hwnd_voice_preview = Some(hwnd);
+        }
+        if let Some(hwnd) = st.hwnd_voice_preview {
+            if let Ok(edit) = GetDlgItem(Some(hwnd), IDC_VP_EDIT as i32) {
+                let s = HSTRING::from(trimmed);
+                let _ = SetWindowTextW(edit, &s);
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 struct AppUiState {
     settings: GuiSettings,
     settings_path: PathBuf,
@@ -640,6 +880,13 @@ struct AppUiState {
     hwnd_shield: Option<HWND>,
     privacy_shield_on: bool,
     last_caption_text: std::cell::RefCell<String>,
+    hwnd_voice_preview: Option<HWND>,
+    scenes: ScenesFile,
+    scenes_path: PathBuf,
+    context_reminders: ContextRemindersFile,
+    context_reminders_path: PathBuf,
+    context_watcher: ContextWatcher,
+    remote_status_path: PathBuf,
 
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -1168,11 +1415,16 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
         let voiceprint_path = voice_gate::voiceprint_path(&home);
         let mut vp = voice_gate::load_voice_profile(&voiceprint_path);
         vp.enabled = settings.main_voice_only;
+        set_main_voice_gate(vp.enabled, vp.min_rms);
         let habits_path = habits::habits_path(&home);
         let doc_index_path = doc_index::index_path(&home);
         let macros_path = macros::macros_path(&home);
         let clip_sync_path = clip_sync::clip_sync_path(&home);
         let layouts_path = home.join(".freefall").join("layouts.json");
+        let scenes_path = scenes::scenes_path(&home);
+        let context_reminders_path = context_reminders::context_reminders_path(&home);
+        let remote_status_path = home.join(".freefall").join("remote-status.json");
+        write_remote_status(&remote_status_path, "idle", "Ready");
         let startup_baseline_path = defense::startup_baseline_path(&home);
         if defense::load_baseline(&startup_baseline_path).is_none() {
             let cur = defense::list_startup_items(&startup_folder_path());
@@ -1239,6 +1491,13 @@ pub fn run_gui(brain_url: &str, initial_mode: Mode, initial_private: Option<Stri
             hwnd_shield: None,
             privacy_shield_on: false,
             last_caption_text: std::cell::RefCell::new(String::new()),
+            hwnd_voice_preview: None,
+            scenes: scenes::load_scenes(&scenes_path),
+            scenes_path,
+            context_reminders: context_reminders::load_context_reminders(&context_reminders_path),
+            context_reminders_path,
+            context_watcher: ContextWatcher::default(),
+            remote_status_path,
             bg_brush,
             input_brush,
             font_ui,
@@ -2770,6 +3029,21 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == ACTIVE_TIMER_TICK => {
+                // Context Reminders: check active window focus (deduplicated per activation)
+                if !st.context_reminders.reminders.is_empty() {
+                    let fg = GetForegroundWindow();
+                    if !fg.0.is_null() {
+                        let title = get_window_text_string(fg);
+                        let exe = foreground_exe_name(fg);
+                        let fired = st.context_watcher.on_focus(&exe, &title, &st.context_reminders);
+                        for r in fired {
+                            let msg = format!("Context reminder: {}", r.message);
+                            sfx::play(SoundPack::parse(&st.settings.sound_pack), SfxCue::Wake);
+                            st.show_caption(&msg);
+                            st.push_log(&msg);
+                        }
+                    }
+                }
                 if !st.timers.is_empty() {
                     let now = Instant::now();
                     let mut done = Vec::new();
@@ -2935,6 +3209,25 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         let _ = memory::save_memory(&st.memory_path, &st.memory);
                         let wpath = HSTRING::from(st.memory_path.display().to_string());
                         let _ = ShellExecuteW(None, w!("open"), w!("notepad.exe"), &wpath, None, SW_SHOW);
+                    }
+                    IDM_SCENES => {
+                        let _ = scenes::save_scenes(&st.scenes_path, &st.scenes);
+                        let wpath = HSTRING::from(st.scenes_path.display().to_string());
+                        let _ = ShellExecuteW(None, w!("open"), w!("notepad.exe"), &wpath, None, SW_SHOW);
+                    }
+                    IDM_CONTEXT_REMINDERS => {
+                        let _ = context_reminders::save_context_reminders(&st.context_reminders_path, &st.context_reminders);
+                        let wpath = HSTRING::from(st.context_reminders_path.display().to_string());
+                        let _ = ShellExecuteW(None, w!("open"), w!("notepad.exe"), &wpath, None, SW_SHOW);
+                    }
+                    IDM_VOICE_PREVIEW_TOGGLE => {
+                        st.settings.voice_preview_enabled = !st.settings.voice_preview_enabled;
+                        let _ = save_settings_to(&st.settings_path, &st.settings);
+                        st.show_caption(if st.settings.voice_preview_enabled {
+                            "Voice Preview ON"
+                        } else {
+                            "Voice Preview OFF"
+                        });
                     }
                     IDM_UPLOAD_LOGO => {
                         if let Some(p) = pick_custom_logo_file()
@@ -3196,6 +3489,9 @@ unsafe fn show_orb_menu(host_hwnd: HWND, orb_hwnd: HWND, st: &AppUiState) {
             let _ = AppendMenuW(sub_qa, MF_STRING, IDM_CLIPBOARD_SUM, w!("Clipboard AI: Summarize"));
             let _ = AppendMenuW(sub_qa, MF_STRING, IDM_UNDO_LAST, w!("Undo Last Action"));
             let _ = AppendMenuW(sub_qa, chk(st.privacy_shield_on), IDM_PRIVACY_SHIELD, w!("Privacy Shield (Dim Screen)"));
+            let _ = AppendMenuW(sub_qa, chk(st.settings.voice_preview_enabled), IDM_VOICE_PREVIEW_TOGGLE, w!("Voice Preview Before Run"));
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_SCENES, w!("Workspace Scenes..."));
+            let _ = AppendMenuW(sub_qa, MF_STRING, IDM_CONTEXT_REMINDERS, w!("Context Reminders..."));
             let _ = AppendMenuW(sub_qa, MF_STRING, IDM_MEMORY, w!("Memory && Routines..."));
             let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_POPUP, sub_qa.0 as usize, w!("Quick Actions"));
         }
@@ -3319,6 +3615,7 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             st.push_log(&format!("Victor: {txt}"));
         }
         GuiEvent::Error(e) => {
+            write_remote_status(&st.remote_status_path, "error", &e.message);
             st.orb_mood = OrbMood::Error;
             st.show_orb();
             st.show_caption(&format!("Error: {}", e.message));
@@ -3330,6 +3627,7 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             }
         }
         GuiEvent::Task(t) => {
+            write_remote_status(&st.remote_status_path, &t.state, &t.title);
             st.push_log(&format!("task {}: {}", t.state, t.title));
             st.orb_mood = match t.state.as_str() {
                 "done" => OrbMood::Success,
@@ -3363,6 +3661,11 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             st.show_confirm(p);
         }
         GuiEvent::LiveState(ls) => {
+            write_remote_status(
+                &st.remote_status_path,
+                if ls.on { "live" } else if ls.error.is_some() { "error" } else { "idle" },
+                ls.error.as_deref().unwrap_or(if ls.on { "Live Voice Active" } else { "Idle" }),
+            );
             st.live_on = ls.on;
             st.orb_mood = if ls.on {
                 OrbMood::Listening
@@ -3387,17 +3690,17 @@ fn handle_gui_event(st: &mut AppUiState, ev: GuiEvent) {
             ));
         }
         GuiEvent::LiveTranscript(tr) => {
-            let tag = if matches!(tr.role, freefall_client_core::protocol::Speaker::User) {
-                "You"
-            } else {
-                "Victor"
-            };
+            let is_user = matches!(tr.role, freefall_client_core::protocol::Speaker::User);
+            let tag = if is_user { "You" } else { "Victor" };
             if tr.is_final == Some(false) {
                 st.set_status_only(&format!("{tag}: {}", tr.text));
                 st.show_caption(&format!("{tag}: {}", tr.text));
             } else {
                 st.show_caption(&format!("{tag}: {}", tr.text));
                 st.push_log(&format!("[live {tag}] {}", tr.text));
+                if is_user && st.settings.voice_preview_enabled {
+                    show_voice_preview(st, &tr.text);
+                }
             }
         }
         GuiEvent::LiveActivity(act) => {
@@ -3567,6 +3870,143 @@ fn submit_from_cmd_box(st: &mut AppUiState) {
 
 fn execute_command_text(st: &mut AppUiState, text: String) {
     unsafe {
+        // Workspace Scenes CRUD & restore (0 API calls)
+        if let Some(sc) = scenes::parse_scene_command(&text) {
+            match sc {
+                SceneCommand::Create { name, apps, audio } | SceneCommand::Edit { name, apps, audio } => {
+                    let scene = WorkspaceScene {
+                        name: name.clone(),
+                        apps: apps
+                            .into_iter()
+                            .map(|t| SceneApp {
+                                target: t,
+                                window_match: None,
+                                rect: None,
+                            })
+                            .collect(),
+                        audio,
+                    };
+                    match st.scenes.upsert(scene) {
+                        Ok(key) => {
+                            let _ = scenes::save_scenes(&st.scenes_path, &st.scenes);
+                            st.show_caption(&format!("Saved scene '{key}'"));
+                            st.push_log(&format!("scene saved: {key}"));
+                        }
+                        Err(e) => {
+                            st.show_caption(&format!("Scene error: {e}"));
+                            st.push_log(&format!("scene error: {e}"));
+                        }
+                    }
+                }
+                SceneCommand::Delete(name) => match st.scenes.delete(&name) {
+                    Ok(true) => {
+                        let _ = scenes::save_scenes(&st.scenes_path, &st.scenes);
+                        st.show_caption(&format!("Deleted scene '{name}'"));
+                    }
+                    Ok(false) => st.show_caption(&format!("Scene '{name}' not found")),
+                    Err(e) => st.show_caption(&format!("Scene error: {e}")),
+                },
+                SceneCommand::List => {
+                    if st.scenes.scenes.is_empty() {
+                        st.show_caption("No workspace scenes saved");
+                        st.push_log("scenes: none saved yet");
+                    } else {
+                        let names: Vec<String> = st.scenes.scenes.keys().cloned().collect();
+                        let msg = format!("Scenes: {}", names.join(", "));
+                        st.show_caption(&msg);
+                        st.push_log(&msg);
+                    }
+                }
+                SceneCommand::Restore(name) => restore_scene_best_effort(st, &name),
+            }
+            return;
+        }
+
+        // Context Reminders CRUD (0 API calls)
+        if let Some(rc) = context_reminders::parse_context_reminder_command(&text) {
+            match rc {
+                ContextReminderCommand::Add {
+                    app_match,
+                    doc_match,
+                    message,
+                } => match st.context_reminders.add(&app_match, doc_match.as_deref(), &message) {
+                    Ok(r) => {
+                        let _ = context_reminders::save_context_reminders(&st.context_reminders_path, &st.context_reminders);
+                        let msg = format!("Reminder #{} set for {}", r.id, r.app_match);
+                        st.show_caption(&msg);
+                        st.push_log(&msg);
+                    }
+                    Err(e) => st.show_caption(&format!("Reminder error: {e}")),
+                },
+                ContextReminderCommand::Enable(id) => {
+                    if st.context_reminders.set_enabled(id, true) {
+                        let _ = context_reminders::save_context_reminders(&st.context_reminders_path, &st.context_reminders);
+                        st.show_caption(&format!("Enabled reminder #{id}"));
+                    } else {
+                        st.show_caption(&format!("Reminder #{id} not found"));
+                    }
+                }
+                ContextReminderCommand::Disable(id) => {
+                    if st.context_reminders.set_enabled(id, false) {
+                        let _ = context_reminders::save_context_reminders(&st.context_reminders_path, &st.context_reminders);
+                        st.show_caption(&format!("Disabled reminder #{id}"));
+                    } else {
+                        st.show_caption(&format!("Reminder #{id} not found"));
+                    }
+                }
+                ContextReminderCommand::Edit { id, message } => match st.context_reminders.edit_message(id, &message) {
+                    Ok(true) => {
+                        let _ = context_reminders::save_context_reminders(&st.context_reminders_path, &st.context_reminders);
+                        st.show_caption(&format!("Updated reminder #{id}"));
+                    }
+                    Ok(false) => st.show_caption(&format!("Reminder #{id} not found")),
+                    Err(e) => st.show_caption(&format!("Reminder error: {e}")),
+                },
+                ContextReminderCommand::Delete(id) => {
+                    if st.context_reminders.delete(id) {
+                        let _ = context_reminders::save_context_reminders(&st.context_reminders_path, &st.context_reminders);
+                        st.show_caption(&format!("Deleted reminder #{id}"));
+                    } else {
+                        st.show_caption(&format!("Reminder #{id} not found"));
+                    }
+                }
+                ContextReminderCommand::List => {
+                    if st.context_reminders.reminders.is_empty() {
+                        st.show_caption("No context reminders saved");
+                        st.push_log("context reminders: none saved");
+                    } else {
+                        for r in &st.context_reminders.reminders {
+                            let state = if r.enabled { "on" } else { "off" };
+                            let doc = r.doc_match.as_deref().unwrap_or("*");
+                            st.push_log(&format!("#{}: [{}] {}/{} -> {}", r.id, state, r.app_match, doc, r.message));
+                        }
+                        st.show_caption(&format!("{} context reminder(s)", st.context_reminders.reminders.len()));
+                    }
+                }
+            }
+            return;
+        }
+
+        // Voice Preview opt-in controls
+        if matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "enable voice preview" | "voice preview on"
+        ) {
+            st.settings.voice_preview_enabled = true;
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            st.show_caption("Voice Preview ON");
+            return;
+        }
+        if matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "disable voice preview" | "voice preview off"
+        ) {
+            st.settings.voice_preview_enabled = false;
+            let _ = save_settings_to(&st.settings_path, &st.settings);
+            st.show_caption("Voice Preview OFF");
+            return;
+        }
+
         // Ghost Protocol / Stealth Lock (<100 ms, 0 API calls)
         if features::is_ghost_protocol(&text) {
             st.show_caption("Ghost Protocol engaged");
@@ -3916,14 +4356,16 @@ fn execute_command_text(st: &mut AppUiState, text: String) {
         if matches!(norm_low.as_str(), "enable main voice only" | "main voice on" | "speaker lock on") {
             st.settings.main_voice_only = true;
             st.voice_gate.profile.enabled = true;
+            set_main_voice_gate(true, st.voice_gate.profile.min_rms);
             let _ = save_settings_to(&st.settings_path, &st.settings);
             let _ = voice_gate::save_voice_profile(&st.voiceprint_path, &st.voice_gate.profile);
-            st.show_caption("Main-voice gate ON");
+            st.show_caption("Main-voice gate ON (Live + Auto-wake)");
             return;
         }
         if matches!(norm_low.as_str(), "disable main voice only" | "main voice off" | "speaker lock off") {
             st.settings.main_voice_only = false;
             st.voice_gate.profile.enabled = false;
+            set_main_voice_gate(false, st.voice_gate.profile.min_rms);
             let _ = save_settings_to(&st.settings_path, &st.settings);
             let _ = voice_gate::save_voice_profile(&st.voiceprint_path, &st.voice_gate.profile);
             st.show_caption("Main-voice gate OFF");
@@ -3932,6 +4374,7 @@ fn execute_command_text(st: &mut AppUiState, text: String) {
         if matches!(norm_low.as_str(), "calibrate my voice" | "calibrate voice") {
             let lvl = global_mic_level().max(0.28);
             st.voice_gate.calibrate(lvl);
+            set_main_voice_gate(st.voice_gate.profile.enabled, st.voice_gate.profile.min_rms);
             let _ = voice_gate::save_voice_profile(&st.voiceprint_path, &st.voice_gate.profile);
             let msg = format!("Voice calibrated (min RMS {:.2})", st.voice_gate.profile.min_rms);
             st.orb_mood = OrbMood::Success;

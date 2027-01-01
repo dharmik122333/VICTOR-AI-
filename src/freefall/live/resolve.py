@@ -53,6 +53,9 @@ ROLE_WORDS: dict[str, set[str]] = {
     "checkbox": {"AXCheckBox", "checkbox"},
     "tab": {"AXTab", "AXRadioButton", "tab", "radio"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem", "menuitem"},
+    "chat": {"AXCell", "AXRow", "AXButton", "button", "row", "cell", "listitem"},
+    "contact": {"AXCell", "AXRow", "AXButton", "button", "row", "cell", "listitem"},
+    "message": {"AXCell", "AXRow", "AXStaticText", "row", "cell", "listitem", "text"},
 }
 ORDINALS = {
     "first": 1,
@@ -107,7 +110,7 @@ INTERACTIVE = (
     TEXT_ROLES
     | BUTTON_ROLES
     | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
-    | {"cell", "row", "slider", "image", "text"}
+    | {"cell", "row", "listitem", "slider", "image", "text"}
 )
 
 

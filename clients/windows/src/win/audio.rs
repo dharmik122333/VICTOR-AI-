@@ -65,10 +65,87 @@ unsafe fn detect_format(pwfx: *const WAVEFORMATEX) -> Result<(RawFormat, u32, u1
 }
 
 static GLOBAL_MIC_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+static MAIN_VOICE_GATE_ENABLED: AtomicBool = AtomicBool::new(false);
+static MAIN_VOICE_MIN_RMS_BITS: AtomicU32 = AtomicU32::new(0x3E61_47AE); // 0.22f32
+
+/// Configure the lock-free real-time main-voice gate applied to Live mic PCM chunks.
+pub fn set_main_voice_gate(enabled: bool, min_rms: f32) {
+    MAIN_VOICE_GATE_ENABLED.store(enabled, Ordering::Relaxed);
+    MAIN_VOICE_MIN_RMS_BITS.store(min_rms.clamp(0.05, 0.70).to_bits(), Ordering::Relaxed);
+}
 
 /// Latest lock-free WASAPI mic RMS amplitude (`0.0..=1.0`) for UI orb reactivity.
 pub fn global_mic_level() -> f32 {
     f32::from_bits(GLOBAL_MIC_LEVEL_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
+
+/// Compute normalized RMS (`0.0..=1.0`) and zero-crossing rate (`0.0..=1.0`)
+/// of little-endian PCM16 mono bytes in a single zero-allocation pass.
+pub fn chunk_rms_and_zcr_pcm16(pcm: &[u8]) -> (f32, f32) {
+    let samples = pcm.len() / 2;
+    if samples == 0 {
+        return (0.0, 0.0);
+    }
+    let mut sum_sq = 0.0f64;
+    let mut crossings = 0usize;
+    let mut prev_pos: Option<bool> = None;
+    for pair in pcm.chunks_exact(2) {
+        let raw = i16::from_le_bytes([pair[0], pair[1]]);
+        let s = raw as f64 / 32768.0;
+        sum_sq += s * s;
+        let pos = raw >= 0;
+        if let Some(p) = prev_pos
+            && p != pos
+        {
+            crossings += 1;
+        }
+        prev_pos = Some(pos);
+    }
+    let rms = (sum_sq / samples as f64).sqrt() as f32;
+    let zcr = if samples > 1 {
+        crossings as f32 / (samples - 1) as f32
+    } else {
+        0.0
+    };
+    (rms, zcr)
+}
+
+const GATE_HANG_CHUNKS: u8 = 8;
+
+/// Filter captured PCM16 chunks using adaptive noise-floor + proximity RMS +
+/// zero-crossing speech-band check + holdover hysteresis so background chatter,
+/// fan hum, and sharp non-speech clicks are muted while your full sentence
+/// streams without clipping trailing syllables.
+pub fn apply_main_voice_gate(
+    chunks: Vec<Vec<u8>>,
+    enabled: bool,
+    min_rms: f32,
+    noise_floor: &mut f32,
+    hang_chunks: &mut u8,
+) -> Vec<Vec<u8>> {
+    if !enabled {
+        return chunks;
+    }
+    let effective_min = (min_rms * 0.45).max(0.02);
+    chunks
+        .into_iter()
+        .map(|chunk| {
+            let (rms, zcr) = chunk_rms_and_zcr_pcm16(&chunk);
+            let thresh = effective_min.max(*noise_floor * 2.1);
+            let speech_band = (0.015..=0.42).contains(&zcr);
+            if rms >= thresh && (speech_band || rms >= thresh * 1.8) {
+                *hang_chunks = GATE_HANG_CHUNKS;
+                chunk
+            } else if *hang_chunks > 0 {
+                *hang_chunks = hang_chunks.saturating_sub(1);
+                chunk
+            } else {
+                // Track quiet room noise floor slowly and mute background chatter.
+                *noise_floor = (*noise_floor * 0.94 + rms * 0.06).clamp(0.004, 0.25);
+                vec![0u8; chunk.len()]
+            }
+        })
+        .collect()
 }
 
 pub struct WinAudio {
@@ -80,6 +157,8 @@ pub struct WinAudio {
     render_running: Arc<AtomicBool>,
     playback: Arc<Mutex<PlaybackBuffer>>,
     render_thread: Option<JoinHandle<()>>,
+    gate_noise_floor: f32,
+    gate_hang_chunks: u8,
 }
 
 impl Default for WinAudio {
@@ -99,6 +178,8 @@ impl WinAudio {
             render_running: Arc::new(AtomicBool::new(false)),
             playback: Arc::new(Mutex::new(PlaybackBuffer::default())),
             render_thread: None,
+            gate_noise_floor: 0.015,
+            gate_hang_chunks: 0,
         }
     }
 
@@ -167,10 +248,20 @@ impl Audio for WinAudio {
     }
 
     fn drain_mic_pcm(&mut self) -> Vec<Vec<u8>> {
-        self.mic_resampler
+        let chunks = self
+            .mic_resampler
             .lock()
             .map(|mut r| r.drain())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let enabled = MAIN_VOICE_GATE_ENABLED.load(Ordering::Relaxed);
+        let min_rms = f32::from_bits(MAIN_VOICE_MIN_RMS_BITS.load(Ordering::Relaxed));
+        apply_main_voice_gate(
+            chunks,
+            enabled,
+            min_rms,
+            &mut self.gate_noise_floor,
+            &mut self.gate_hang_chunks,
+        )
     }
 
     fn mic_level(&self) -> f32 {
@@ -413,5 +504,39 @@ fn run_render_thread(running: Arc<AtomicBool>, playback: Arc<Mutex<PlaybackBuffe
             let _ = render.ReleaseBuffer(free, flags);
         }
         let _ = client.Stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone_chunk(amp: i16, samples: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(samples * 2);
+        for _ in 0..samples {
+            out.extend_from_slice(&amp.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn main_voice_gate_mutes_chatter_and_keeps_holdover_tail() {
+        let quiet = tone_chunk(400, 32); // ~0.012 RMS
+        let loud = tone_chunk(9000, 32); // ~0.27 RMS
+        let mut floor = 0.01;
+        let mut hang = 0u8;
+
+        // Quiet background chatter is muted to zeros.
+        let out = apply_main_voice_gate(vec![quiet.clone()], true, 0.22, &mut floor, &mut hang);
+        assert!(out[0].iter().all(|&b| b == 0));
+
+        // Loud primary voice passes and opens holdover tail.
+        let out = apply_main_voice_gate(vec![loud.clone(), quiet.clone()], true, 0.22, &mut floor, &mut hang);
+        assert_eq!(out[0], loud);
+        assert_eq!(out[1], quiet, "holdover tail prevents clipping trailing syllables");
+
+        // Disabled mode passes every chunk unmodified.
+        let out = apply_main_voice_gate(vec![quiet.clone()], false, 0.22, &mut floor, &mut hang);
+        assert_eq!(out[0], quiet);
     }
 }

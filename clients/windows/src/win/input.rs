@@ -208,7 +208,7 @@ fn send_paced(records: &[Record]) -> usize {
     for rec in records {
         let cur_mouse = matches!(rec, Record::Mouse { .. });
         if prev_mouse && cur_mouse {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(6));
         }
         let n = send(std::slice::from_ref(rec));
         accepted += n;

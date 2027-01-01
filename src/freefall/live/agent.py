@@ -672,7 +672,7 @@ class LiveAgent:
         return out
 
     async def tool_find(self, target: str = "") -> dict:
-        f = await self.resolver.find(target, wait_s=0.6)
+        f = await self.resolver.find(target, wait_s=0.25)
         if f is None:
             return {"ok": True, "found": False, "target": target}
         await self.s.emit(
@@ -808,7 +808,7 @@ class LiveAgent:
     async def tool_check(self, question: str = "") -> dict:
         if self.last_act_t is not None:
             # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
+            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=0.6)
         frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}

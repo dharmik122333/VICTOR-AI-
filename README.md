@@ -26,6 +26,11 @@
   - Per-Monitor V2 DPI aware from process start so clicks land cleanly even on `125%` / `150%` laptop display scaling.
   - Background mode drives a single chosen app through Windows UI Automation (`IUIAutomation`) without stealing your cursor.
 - **Confirmation Pill + Safety Gate:** Risky shortcuts (closing apps/windows with `Alt+F4`, `Ctrl+W`, `Shift+Delete`, etc.) show a non-activating confirmation popup with a `0.5 s` accidental-click lock before enabling **Approve**.
+- **Workspace Scenes, Voice Preview & Context Reminders:**
+  - **Workspace Scenes** (`~/.freefall/scenes.json`): `create scene coding: code, chrome, mute`, `edit scene coding: code, terminal`, `restore scene coding`, `delete scene coding`, `list scenes`. Restores best-effort without closing unrelated windows or modifying unlisted settings.
+  - **Voice Preview (opt-in)**: `enable voice preview` / `disable voice preview` (or orb menu → *Quick Actions → Voice Preview Before Run*) opens an editable transcript dialog with explicit **Confirm (Run)** / **Cancel** before running final Live voice transcripts. Defaults to `false` to preserve the existing voice flow.
+  - **Context Reminders** (`~/.freefall/context_reminders.json`): `remind when opening notepad / notes.md: check tasks`, `enable reminder 1`, `disable reminder 1`, `edit reminder 1: updated`, `delete reminder 1`, `list reminders`. Fires once per focus activation. *Limitation*: document detection matches the active window title; apps that omit document names from their title bar fall back to app-level matching only.
+  - **Elemental Orb FX**: Right-click/click the orb → *Elements (Orb FX)* (`doom`, `fire`, `water`, `lightning`, `wind`, `earth`).
 - **Works With Almost Any Model:** Google Gemini, OpenRouter, OpenAI, Anthropic, DeepSeek, ChatGPT/Codex CLI (`chatgpt:`), Ollama, LM Studio, or vLLM.
 
 ---
